@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
@@ -26,6 +25,7 @@ from nitro_ai_judge_cli import api, cloud, config, state  # noqa: E402
 FORM = b'<form method="post"><input name="username"><input type="password" name="password">%s</form>'
 SESSION = "notebook-session|only-this-cookie+"
 PASSWORD = "a+b & p\u00e4ssword"
+JUDGE_PASSWORD_VECTOR = "UC9un45MHE67kfsZVjRR9lkcqr6I5NwS/ffpTweovz8="
 
 
 def _jwt(subject: str | int, signature: str, **claims: object) -> str:
@@ -150,9 +150,8 @@ class CloudTests(unittest.TestCase):
         _, _, judge_headers, judge_form = server.requests[0]
         self.assertEqual(judge_headers["origin"], server.url)
         self.assertNotIn("cookie", judge_headers)
-        password_digest = base64.b64encode(hashlib.sha256(PASSWORD.encode()).digest()).decode()
         self.assertEqual(parse_qs(judge_form.decode()), {
-            "username": ["alice@example.test"], "password": [password_digest],
+            "username": ["alice@example.test"], "password": [JUDGE_PASSWORD_VECTOR],
         })
         self.assertNotIn("cookie", server.requests[1][2])
         _, _, login_headers, form = server.requests[2]

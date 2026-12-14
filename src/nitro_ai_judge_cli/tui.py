@@ -2487,7 +2487,7 @@ class NitroTUI(App[int]):
             self._render_overview_search(search)
 
     def action_focus_overview_search(self) -> None:
-        self.query_one("#view-overview", VerticalScroll).focus(scroll_visible=False)
+        self.set_focus(self.query_one("#view-overview", VerticalScroll), scroll_visible=False)
 
     def action_close_overview_search(self) -> None:
         self._close_overview_search(restore_focus=True)
@@ -3319,35 +3319,36 @@ class NitroTUI(App[int]):
 
     def _focus_submission_list(self) -> None:
         self.submission_focus = "list"
-        self.query_one("#submission-list", ListView).focus()
+        self.set_focus(self.query_one("#submission-list", ListView))
 
     def _focus_submission_detail(self) -> None:
         self.submission_focus = "detail"
-        self.query_one("#submission-detail-scroll", VerticalScroll).focus()
+        self.set_focus(self.query_one("#submission-detail-scroll", VerticalScroll))
 
     def _toggle_submission_focus(self) -> None:
         if self.submission_focus == "detail":
             self._focus_submission_list()
         else:
             self._focus_submission_detail()
+
     def _focus_active(self) -> None:
         self._sync_submission_view()
         self._refresh_context_bindings()
         if self.layout_mode == "too-small":
             return
         if self.active_pane == "contests":
-            self.query_one("#contest-list", ListView).focus()
+            self.set_focus(self.query_one("#contest-list", ListView))
         elif self.active_pane == "tasks":
-            self.query_one("#task-list", ListView).focus()
+            self.set_focus(self.query_one("#task-list", ListView))
         elif self.active_view == 3:
             if self.submission_focus == "detail" and self.current_submission is not None:
                 self._focus_submission_detail()
             else:
                 self._focus_submission_list()
         else:
-            self.query_one(
+            self.set_focus(self.query_one(
                 f"#view-{('overview', 'data', 'submissions', 'play')[self.active_view - 1]}"
-            ).focus()
+            ))
         self._mark_focus()
 
     def _mark_focus(self) -> None:

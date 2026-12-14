@@ -39,13 +39,12 @@ class TUIRequirements(unittest.IsolatedAsyncioTestCase):
                     if overview.max_scroll_y >= 7:
                         break
                     await pilot.pause(.05)
+                overview.scroll_to(y=7, animate=False, immediate=True)
+                await fixtures.wait_for_ui(lambda: overview.scroll_y > 0)
+                original_scroll = overview.scroll_y
                 original_focus = app.query_one("#view-nav", tui.Tabs)
                 app.set_focus(original_focus, scroll_visible=False)
-                await fixtures.wait_for_ui(lambda: app.focused is original_focus and app.active_pane == "right")
-                overview.scroll_to(y=7, animate=False, immediate=True)
-                await pilot.pause()
-                original_scroll = overview.scroll_y
-                self.assertGreater(original_scroll, 0)
+                self.assertIs(app.focused, original_focus)
                 with patch.object(tui, "load_task_view", side_effect=AssertionError("search must be local")) as load:
                     await pilot.press("/")
                     field = app.query_one("#overview-filter", Input)
@@ -85,11 +84,9 @@ class TUIRequirements(unittest.IsolatedAsyncioTestCase):
                     await pilot.press("escape")
                     self.assertTrue(search.display)
                     await pilot.press("escape")
-                    await pilot.pause()
-                    self.assertFalse(search.display)
+                    await fixtures.wait_for_ui(lambda: not search.display and app.focused is original_focus)
                     self.assertTrue(app.query_one("#overview").display)
-                    self.assertIs(app.focused, original_focus)
-                    self.assertEqual(overview.scroll_y, original_scroll)
+                    await fixtures.wait_for_ui(lambda: overview.scroll_y == original_scroll)
                     load.assert_not_called()
 
     async def test_follow_pause_resume_bounded_history_and_exit(self):
