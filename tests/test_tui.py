@@ -679,12 +679,15 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
         ):
             app = tui.NitroTUI()
             async with app.run_test(size=(120, 30)) as pilot:
-                await app.workers.wait_for_complete()
+                status = app.query_one("#status-line", Static)
+                # Authentication queues a separate live refresh. Do not retain
+                # a cached row that this refresh can replace before Pilot clicks.
+                await wait_for_ui(lambda: str(status.content).endswith("2 contests"))
                 await pilot.pause()
                 contests = app.query_one("#contest-list", ListView)
                 first_contest_item = contests.children[0]
-                self.assertTrue(await pilot.click(contests.children[0]))
-                await app.workers.wait_for_complete()
+                self.assertTrue(await pilot.click(first_contest_item))
+                await wait_for_ui(lambda: str(status.content).endswith(f"{len(TASKS)} tasks"))
                 await pilot.pause()
                 tasks = app.query_one("#task-list", ListView)
                 self.assertIs(contests.children[0], first_contest_item)
@@ -693,8 +696,7 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.current_contest, CONTEST)
                 self.assertEqual(app.active_pane, "tasks")
                 self.assertTrue(await pilot.click(tasks.children[1]))
-                await pilot.pause(0.2)
-                self.assertEqual(app.current_task["id"], "backend-9")
+                await wait_for_ui(lambda: app.current_task and app.current_task["id"] == "backend-9")
 
                 for tab_id, number, view_id in (
                     ("tab-data", 2, "view-data"),
@@ -703,8 +705,7 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                     ("tab-overview", 1, "view-overview"),
                 ):
                     self.assertTrue(await pilot.click(f"#{tab_id}"))
-                    await pilot.pause(0.05)
-                    self.assertEqual(app.active_view, number)
+                    await wait_for_ui(lambda: app.active_view == number)
                     self.assertEqual(
                         app.query_one("#task-views", ContentSwitcher).current,
                         view_id,
@@ -930,11 +931,10 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
         ):
             app = tui.NitroTUI()
             async with app.run_test(size=(110, 32)) as pilot:
-                await pilot.pause(0.2)
+                await wait_for_ui(lambda: app.session.state is not None)
                 await pilot.press("3")
-                await pilot.pause(0.2)
                 rows = app.query_one("#submission-list", ListView)
-                self.assertEqual(len(rows.children), 1)
+                await wait_for_ui(lambda: len(rows.children) == 1)
                 self.assertEqual(app.visible_submissions[0]["id"], "mine")
                 app.set_focus(app.query_one("#task-list", ListView), scroll_visible=False)
                 await wait_for_ui(lambda: app.active_pane == "tasks")
