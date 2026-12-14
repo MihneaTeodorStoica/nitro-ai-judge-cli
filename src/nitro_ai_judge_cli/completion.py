@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import Any, Callable, Iterable, Iterator
 
-from .config import DEFAULT_PAGE_SIZE, DEFAULT_SUBMISSION_PAGE_SIZE, TASK_FILE_CATEGORIES
+from .config import DEFAULT_PAGE_SIZE, DEFAULT_SUBMISSION_PAGE_SIZE, MAX_PAGINATION_PAGES, TASK_FILE_CATEGORIES
 from .state import load_context, selected_contest, selected_submission, selected_task
 
 
@@ -49,8 +49,8 @@ OPTION_GROUPS = {
         ("-m", "--mode"), ("--help",),
     ),
     "submission": (
-        ("--org",), ("--comp",), ("--task-id",), ("-w", "--wait"),
-        ("--wait-timeout",), ("--help",),
+        ("--org",), ("--comp",), ("--task-id",), ("-m", "--mode"),
+        ("-w", "--wait"), ("--wait-timeout",), ("--help",),
     ),
     "set-final": (("--help",),),
     "unset-final": (("--help",),),
@@ -106,7 +106,7 @@ VALUE_OPTIONS = {
     "submissions": {
         "-a", "--author", "-p", "--page", "-n", "--page-size", "-m", "--mode",
     },
-    "submission": {"--org", "--comp", "--task-id", "--wait-timeout"},
+    "submission": {"--org", "--comp", "--task-id", "-m", "--mode", "--wait-timeout"},
 }
 REPEATABLE_OPTION_GROUPS = {"download-data": {"-c"}}
 
@@ -215,12 +215,12 @@ def _cached_submissions_for(
 ) -> list[str]:
     if not target:
         return []
-    cache = context.get("cache", {})
-    bucket = cache.get("submissions", {}) if isinstance(cache, dict) else {}
-    items = bucket.get("/".join(target), []) if isinstance(bucket, dict) else []
+    from .submissions import cached_owned_submissions, cached_username
+
+    items = cached_owned_submissions("/".join(target), cached_username(), context=context)
     result = []
-    for item in items if isinstance(items, list) else []:
-        if isinstance(item, dict) and item.get("id"):
+    for item in items:
+        if item.get("id") is not None:
             submission_id = str(item["id"])
             result.append(submission_id)
             short_id = submission_id.split("-")[-1]
@@ -331,7 +331,8 @@ def _value_candidates(
             prefix,
         )
     if previous in {"--mode", "-m"}:
-        return _matches(("partial", "complete", "both"), prefix)
+        modes = ("partial", "complete") if command == "submission" else ("partial", "complete", "both")
+        return _matches(modes, prefix)
     if previous == "--pull":
         return _matches(("always", "missing", "never"), prefix)
     if previous in {"--output", "-o", "--source", "-s", "--out-dir", "-d"}:
@@ -446,16 +447,18 @@ def _fill_cache(
     if scope is None:
         return context
     kind, key, target = scope
-    if _cache_contains(context, kind, key):
+    if kind != "submissions" and _cache_contains(context, kind, key):
         return context
     try:
         from .api import ensure_fresh_state, get_auth
         from .contests import load_competitions, load_tasks, load_task_file_categories
         from .state import load_state, update_cache
-        from .submissions import get_username, load_submissions
+        from .submissions import cache_submission_query, cached_submission_snapshot, get_username, iter_submission_modes
 
         auth_state = load_state()
         if not auth_state:
+            return context
+        if kind == "submissions" and cached_submission_snapshot(key, get_username(auth_state), context=context) is not None:
             return context
         auth_state = ensure_fresh_state(auth_state)
         auth = get_auth(auth_state) if auth_state else None
@@ -477,20 +480,22 @@ def _fill_cache(
         elif kind == "task_files":
             items = [{"key": key} for key in load_task_file_categories(cookies, bearer, *target)]
         else:
+            username = get_username(auth_state)
+            if not username:
+                return context
             items = []
-            for mode in ("partial", "complete"):
-                mode_items, _ = load_submissions(
-                    cookies,
-                    bearer,
-                    target[0],
-                    target[1],
-                    target[2],
-                    author=get_username(auth_state),
-                    page=None,
-                    page_size=DEFAULT_SUBMISSION_PAGE_SIZE,
-                    mode=mode,
-                )
+            complete = True
+            for _, mode_items, last_page in iter_submission_modes(
+                cookies, bearer, target[0], target[1], target[2],
+                author=username, page=None, page_size=DEFAULT_SUBMISSION_PAGE_SIZE, mode="both",
+            ):
                 items.extend(mode_items)
+                complete &= last_page < MAX_PAGINATION_PAGES
+            cache_submission_query(
+                key, items, username=username, author=username, page=None,
+                page_size=DEFAULT_SUBMISSION_PAGE_SIZE, mode="both", complete=complete,
+            )
+            return load_context()
         update_cache(kind, key, items)
         return load_context()
     except Exception:

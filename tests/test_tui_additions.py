@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 import sys
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from textual.widgets import Input, ListView, Static
+from textual.widgets import Button, Input, ListView, Static
 
 import test_tui as _tui_tests
 
@@ -62,6 +64,21 @@ class TUIPilotAdditionsTests(unittest.IsolatedAsyncioTestCase):
                 create.assert_called_once()
                 self.assertEqual(create.call_args.args[5:7], ("answer.csv", "solution.py"))
 
+    async def test_known_cloud_only_task_refuses_direct_submit(self) -> None:
+        self.cache_selection()
+        cloud_task = {**TASKS[0], "hasPreJudgingScript": True}
+        with (
+            self.auth_patches(tasks=[cloud_task]),
+            patch.object(tui, "create_submission") as submit,
+        ):
+            app = tui.NitroTUI()
+            async with app.run_test(size=(110, 30)) as pilot:
+                await pilot.pause(0.2)
+                await pilot.press("s")
+                self.assertNotIsInstance(app.screen, tui.SubmitScreen)
+                self.assertIn("Contestant Cloud pre-judging", str(app.query_one("#status-line", Static).content))
+                submit.assert_not_called()
+
     async def test_download_warning_is_visible_in_tui_status(self) -> None:
         self.cache_selection()
         with (
@@ -106,6 +123,10 @@ class TUIPilotAdditionsTests(unittest.IsolatedAsyncioTestCase):
                 rows = app.query_one("#submission-list", ListView)
                 self.assertEqual(len(rows.children), 1)
                 self.assertEqual(app.current_submission["id"], "offline-submission")
+                self.assertIn(
+                    "Stale cache · tester",
+                    str(app.query_one("#submission-title", Static).content),
+                )
 
                 app.current_submission = {**cached, "verdictMessage": "Selected detail"}
                 await app.render_submissions()
@@ -116,6 +137,290 @@ class TUIPilotAdditionsTests(unittest.IsolatedAsyncioTestCase):
                     "Selected detail",
                     str(app.query_one("#submission-detail", Static).content),
                 )
+
+
+    async def test_refresh_reconciles_exact_mode_and_committed_filter_clears_selection(self) -> None:
+        self.cache_selection()
+        base = {"id": "same-id", "username": "tester", "state": "success"}
+        partial = {**base, "_mode": "partial"}
+        complete = {**base, "_mode": "complete", "completeTaskScore": 72}
+        state.update_cache("submissions", "org/contest/backend-7", [partial, complete])
+        state.set_submission(complete)
+        rows = {"partial": [partial], "complete": [complete]}
+
+        def list_rows(*_args, mode, **_kwargs):
+            return rows[mode], 1
+
+        with (
+            self.auth_patches(tasks=TASKS),
+            patch.object(tui, "load_submissions", side_effect=list_rows),
+            patch.object(tui, "load_submission", return_value=complete) as detail,
+            patch.object(tui, "set_submission_final") as final,
+        ):
+            app = tui.NitroTUI()
+            async with app.run_test(size=(110, 30)) as pilot:
+                await pilot.pause(0.2)
+                await pilot.press("3")
+                await pilot.pause(0.2)
+                view = app.query_one("#submission-list", ListView)
+                self.assertEqual(view.highlighted_child.entity_key, ("same-id", "complete"))
+                rows["complete"] = [{**complete, "id": "inserted"}, complete]
+                await pilot.press("r")
+                await pilot.pause(0.2)
+                self.assertEqual(view.highlighted_child.entity_key, ("same-id", "complete"))
+                self.assertEqual(state.load_context()["submission"]["_mode"], "complete")
+
+                await pilot.press("/")
+                field = app.query_one("#submission-filter", Input)
+                field.value = "no matching submission"
+                await pilot.pause()
+                self.assertEqual(state.selected_submission(), "same-id")
+                self.assertEqual(app.current_submission["_mode"], "complete")
+                self.assertTrue(app.query_one("#submission-final", Button).disabled)
+                await pilot.press("escape")
+                self.assertEqual(view.highlighted_child.entity_key, ("same-id", "complete"))
+
+                await pilot.press("/")
+                field.value = "no matching submission"
+                await pilot.press("enter")
+                self.assertIsNone(app.current_submission)
+                self.assertIsNone(state.selected_submission())
+                self.assertTrue(app.query_one("#submission-final", Button).disabled)
+                self.assertIn("Select a submission", str(app.query_one("#submission-detail", Static).content))
+                await pilot.press("f")
+                final.assert_not_called()
+
+                await pilot.press("/")
+                field.value = ""
+                await pilot.press("enter")
+                self.assertIsNone(app.current_submission)
+                view.index = 2
+                await pilot.press("enter")
+                await pilot.pause(0.1)
+                self.assertEqual(detail.call_args.kwargs["mode"], "complete")
+                rows["complete"] = rows["complete"][:1]
+                await pilot.press("r")
+                await pilot.pause(0.2)
+                self.assertIsNone(state.selected_submission())
+                self.assertIsNone(app.current_submission)
+                self.assertGreater(len(view.children), 0)
+
+    async def test_cancelled_login_labels_cache_and_new_account_hides_old_rows(self) -> None:
+        self.cache_selection()
+        cached = {"id": "old-account", "username": "tester", "state": "success"}
+        state.update_cache("submissions", "org/contest/backend-7", [cached])
+        state.set_submission(cached)
+        next_account = {**_tui_tests.AUTH_STATE, "username": "different"}
+        live = {"id": "new-account", "username": "different", "state": "success"}
+
+        with (
+            self.auth_patches(tasks=TASKS),
+            patch.object(tui, "load_state", side_effect=[None, next_account]),
+            patch.object(tui, "save_token_state") as save,
+            patch.object(tui, "do_login", side_effect=[
+                {"success": False, "error": "Login rejected"},
+                {"success": True, "tokens": {"accessToken": "token"}, "username": "different"},
+            ]),
+            patch.object(tui, "load_submissions", side_effect=RuntimeError("unavailable")) as load,
+        ):
+            app = tui.NitroTUI()
+            async with app.run_test(size=(110, 30)) as pilot:
+                await pilot.pause(0.1)
+                app.screen.query_one("#login-username", Input).value = "different"
+                await pilot.press("enter")
+                app.screen.query_one("#login-password", Input).value = "invalid"
+                await pilot.press("enter")
+                await pilot.pause(0.1)
+                self.assertIn("Login rejected", str(app.screen.query_one("#login-error", Static).content))
+                save.assert_not_called()
+                await pilot.press("escape", "3")
+                await pilot.pause(0.1)
+                title = app.query_one("#submission-title", Static)
+                self.assertIn("Stale cache · tester", str(title.content))
+                self.assertEqual([row["id"] for row in app.visible_submissions], ["old-account"])
+                self.assertTrue(app.query_one("#submission-final", Button).disabled)
+
+                await pilot.press("r")
+                app.screen.query_one("#login-username", Input).value = "different"
+                await pilot.press("enter")
+                app.screen.query_one("#login-password", Input).value = "valid"
+                await pilot.press("enter")
+                await pilot.pause(0.2)
+                self.assertNotIn("tester", str(title.content))
+                self.assertFalse(app.visible_submissions)
+                self.assertIsNone(app.current_submission)
+                self.assertIsNone(state.selected_submission())
+                self.assertEqual({call.kwargs["author"] for call in load.call_args_list}, {"different"})
+
+                load.side_effect = lambda *_args, mode, **_kwargs: ([live] if mode == "partial" else [], 1)
+                await pilot.press("r")
+                await pilot.pause(0.2)
+                self.assertEqual([row["id"] for row in app.visible_submissions], ["new-account"])
+                self.assertNotIn("Stale", str(title.content))
+
+    async def test_final_success_updates_both_modes_and_scoped_cache_when_refresh_fails(self) -> None:
+        self.cache_selection()
+        task = "org/contest/backend-7"
+        common = {"username": "tester", "state": "success"}
+        first = {**common, "id": "first", "isFinal": True, "_mode": "partial"}
+        second = {**common, "id": "second", "isFinal": False, "_mode": "partial"}
+        second_complete = {**second, "_mode": "complete"}
+        third = {**common, "id": "third", "isFinal": False, "_mode": "partial"}
+        page = f"{task}?author=tester&page=2&page_size=25&mode=complete"
+        state.update_cache("submissions", task, [first, second, third, second_complete])
+        state.update_cache("submissions", page, [second_complete])
+        state.set_submission(second_complete)
+        fail_refresh = False
+
+        def list_rows(*_args, mode, **_kwargs):
+            if fail_refresh:
+                raise RuntimeError("refresh unavailable")
+            return ([first, second, third] if mode == "partial" else [second_complete]), 1
+
+        def set_final(_cookies, _bearer, sid, final):
+            nonlocal fail_refresh
+            if sid == "third":
+                raise RuntimeError("final limit reached")
+            self.assertEqual((sid, final), ("second", True))
+            fail_refresh = True
+
+        with (
+            self.auth_patches(tasks=TASKS),
+            patch.object(tui, "load_submissions", side_effect=list_rows),
+            patch.object(tui, "load_submission", return_value=third),
+            patch.object(tui, "set_submission_final", side_effect=set_final),
+        ):
+            app = tui.NitroTUI()
+            async with app.run_test(size=(110, 30)) as pilot:
+                await pilot.pause(0.2)
+                await pilot.press("3")
+                await pilot.pause(0.2)
+                await pilot.press("f")
+                self.assertFalse(app.current_submission["isFinal"])
+                await pilot.press("y")
+                await pilot.pause(0.2)
+
+                expected = [("first", True), ("second", True), ("third", False), ("second", True)]
+                self.assertEqual([(row["id"], row["isFinal"]) for row in app.visible_submissions], expected)
+                self.assertEqual([(row["id"], row["isFinal"]) for row in state.cached_items("submissions", task)], expected)
+                self.assertTrue(state.cached_items("submissions", page)[0]["isFinal"])
+                self.assertTrue(state.load_context()["submission"]["isFinal"])
+                self.assertIn("Final: yes", str(app.query_one("#submission-detail", Static).content))
+                self.assertIn("Stale cache · tester", str(app.query_one("#submission-title", Static).content))
+
+                app.query_one("#submission-list", ListView).index = 2
+                await pilot.press("enter")
+                await pilot.pause(0.1)
+                await pilot.click("#submission-final")
+                await pilot.press("y")
+                await pilot.pause(0.2)
+                self.assertFalse(app.current_submission["isFinal"])
+                self.assertEqual([(row["id"], row["isFinal"]) for row in app.visible_submissions], expected)
+                self.assertIn("final limit reached", str(app.query_one("#status-line", Static).content))
+
+    async def test_final_confirmation_and_response_are_bound_to_selection(self) -> None:
+        self.cache_selection()
+        common = {"username": "tester", "state": "success", "isFinal": False}
+        first = {**common, "id": "first"}
+        second = {**common, "id": "second"}
+        state.update_cache("submissions", "org/contest/backend-7", [first, second])
+        state.set_submission(first)
+        rows = [first, second]
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def list_rows(*_args, mode, **_kwargs):
+            return (list(rows) if mode == "partial" else []), 1
+
+        def update_final(_cookies, _bearer, sid, final):
+            self.assertEqual((sid, final), ("second", True))
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(2):
+                raise TimeoutError("test final request did not release")
+
+        with (
+            self.auth_patches(tasks=TASKS),
+            patch.object(tui, "load_submissions", side_effect=list_rows),
+            patch.object(tui, "load_submission", return_value=second),
+            patch.object(tui, "set_submission_final", side_effect=update_final) as update,
+        ):
+            app = tui.NitroTUI()
+            async with app.run_test(size=(110, 30)) as pilot:
+                await pilot.pause(0.2)
+                await pilot.press("3")
+                await pilot.pause(0.2)
+                await pilot.press("f")
+                self.assertIsInstance(app.screen, tui.ConfirmScreen)
+                rows.pop(0)
+                app.refresh_submissions()
+                await pilot.pause(0.2)
+                await pilot.press("y")
+                update.assert_not_called()
+                self.assertIsNone(app.current_submission)
+
+                await pilot.press("enter")
+                await pilot.pause(0.1)
+                await pilot.press("f", "y")
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    self.assertFalse(app.current_submission["isFinal"])
+                    self.assertFalse(state.load_context()["submission"]["isFinal"])
+                    app.open_task(TASKS[1])
+                finally:
+                    release.set()
+                await pilot.pause(0.2)
+                update.assert_called_once()
+                self.assertEqual(state.selected_task(), "backend-9")
+                self.assertIsNone(state.selected_submission())
+                self.assertIsNone(app.current_submission)
+
+    async def test_late_poll_from_another_mode_cannot_replace_detail(self) -> None:
+        self.cache_selection()
+        partial = {
+            "id": "same-id", "_mode": "partial", "username": "tester", "state": "success",
+            "verdictMessage": "Partial feedback",
+        }
+        complete = {**partial, "_mode": "complete", "state": "processing"}
+        state.update_cache("submissions", "org/contest/backend-7", [partial, complete])
+        state.set_submission(complete)
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def list_rows(*_args, mode, **_kwargs):
+            return ([partial] if mode == "partial" else [complete]), 1
+
+        def feedback(*_args, mode, **_kwargs):
+            if mode == "complete":
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(2):
+                    raise TimeoutError("test poll did not release")
+                return {**complete, "state": "fail", "verdictMessage": "Complete feedback"}
+            return partial
+
+        with (
+            self.auth_patches(tasks=TASKS),
+            patch.object(tui, "load_submissions", side_effect=list_rows),
+            patch.object(tui, "load_submission", side_effect=feedback),
+        ):
+            app = tui.NitroTUI()
+            async with app.run_test(size=(110, 30)) as pilot:
+                await pilot.pause(0.2)
+                await pilot.press("3")
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    await pilot.pause(0.1)
+                    await pilot.press("up", "enter")
+                    await pilot.pause(0.1)
+                    self.assertEqual(app.current_submission["_mode"], "partial")
+                finally:
+                    release.set()
+                await pilot.pause(0.2)
+                detail = str(app.query_one("#submission-detail", Static).content)
+                self.assertIn("Partial feedback", detail)
+                self.assertNotIn("Complete feedback", detail)
+                self.assertEqual(state.load_context()["submission"]["_mode"], "partial")
 
 
 if __name__ == "__main__":

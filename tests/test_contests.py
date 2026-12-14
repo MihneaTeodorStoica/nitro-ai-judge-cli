@@ -14,7 +14,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from nitro_ai_judge_cli import contests  # noqa: E402
+from nitro_ai_judge_cli import config, contests  # noqa: E402
 
 
 COOKIES = ("clearance", "session")
@@ -22,6 +22,11 @@ BEARER = "access-token"
 
 
 class ContestRequestTests(unittest.TestCase):
+    def setUp(self) -> None:
+        runtime = patch.object(config, "_runtime", config.RuntimeConfig(config.DEFAULT_API_BASE_URL, False))
+        runtime.start()
+        self.addCleanup(runtime.stop)
+
     def test_competitions_use_api_first_with_exact_params(self) -> None:
         response = {"competitions": [{"competitionSlug": "one"}], "lastPage": "3"}
         with (
@@ -43,7 +48,7 @@ class ContestRequestTests(unittest.TestCase):
         )
         site_request.assert_not_called()
 
-    def test_competitions_fall_back_to_site_after_api_failure(self) -> None:
+    def test_competitions_fall_back_to_site_after_unsupported_default_route(self) -> None:
         events: list[str] = []
         fallback = {
             "routes/competitions/index": {
@@ -98,6 +103,26 @@ class ContestRequestTests(unittest.TestCase):
                 all_pages=True,
             )
         self.assertEqual(items, [{"page": 1}, {"page": 2}, {"page": 3}])
+
+    def test_upstream_pagination_header_ends_full_final_page(self) -> None:
+        pages = [
+            [{"organizationSlug": "org", "competitionSlug": "first"}],
+            [{"organizationSlug": "org", "competitionSlug": "second"}],
+        ]
+        with (
+            patch.object(contests, "api_request_text", side_effect=[
+                (200, json.dumps(page), {"X-Pagination-PageCount": "2"})
+                for page in pages
+            ]) as api_request,
+            patch.object(contests, "request_text") as site,
+        ):
+            items = contests.load_competitions(
+                COOKIES, BEARER, page=None, page_size=1, featured=None, all_pages=True,
+            )
+
+        self.assertEqual(items, [*pages[0], *pages[1]])
+        self.assertEqual([call.kwargs["params"]["page"] for call in api_request.call_args_list], [1, 2])
+        site.assert_not_called()
 
     def test_competition_pagination_is_capped_and_stops_on_repeated_pages(self) -> None:
         requested: list[int] = []
@@ -192,19 +217,75 @@ class ContestRequestTests(unittest.TestCase):
             path="/competitions/org/contest.data", cookies=COOKIES
         )
 
+    def test_api_task_list_keeps_backend_id_separate_from_display_number(self) -> None:
+        tasks = [{"id": 73, "title": "First"}, {"id": 49, "title": "Second"}]
+        with (
+            patch.object(contests, "api_request_text", return_value=(200, json.dumps(tasks), {})) as api_request,
+            patch.object(contests, "request_text") as site,
+        ):
+            result = contests.load_tasks(COOKIES, BEARER, "org", "contest")
+
+        self.assertEqual(result, tasks)
+        self.assertEqual(contests.find_task(result, "1")["id"], 73)
+        self.assertEqual(contests.task_number(result, "73"), "1")
+        api_request.assert_called_once_with(path="/organization/org/competition/contest/tasks", bearer=BEARER)
+        site.assert_not_called()
+
+    def test_authoritative_api_does_not_attempt_public_fallback(self) -> None:
+        loaders = {
+            "competitions": lambda: contests.load_competitions_page(
+                COOKIES, BEARER, page=1, page_size=20, featured=True,
+            ),
+            "tasks": lambda: contests.load_tasks(COOKIES, BEARER, "org", "contest"),
+            "task": lambda: contests.load_task_view(COOKIES, BEARER, "org", "contest", "73"),
+        }
+        default = config.RuntimeConfig(config.DEFAULT_API_BASE_URL, False)
+        cases = [
+            (default, 0, "transport failure"),
+            (default, 200, '<html>wrong response</html>'),
+            (default, 200, '{"message":"unexpected payload"}'),
+            (default, 401, "sign in first"),
+            (default, 403, "permission denied"),
+            (default, 500, "server failure"),
+            (config.RuntimeConfig("https://custom.invalid/api", False), 404, "absent"),
+            (config.RuntimeConfig(f"{config.DEFAULT_API_BASE_URL}/other", False), 405, "absent"),
+            (config.RuntimeConfig(config.DEFAULT_API_BASE_URL, True), 404, "absent"),
+            (config.RuntimeConfig(config.DEFAULT_API_BASE_URL, False, api_source="PROXY_URL"), 405, "absent"),
+        ]
+        for kind, load in loaders.items():
+            for runtime, status, body in cases:
+                with (
+                    self.subTest(kind=kind, runtime=runtime, status=status, body=body),
+                    patch.object(config, "_runtime", runtime),
+                    patch.object(contests, "api_request_text", return_value=(status, body, {})) as api_request,
+                    patch.object(contests, "request_text") as site,
+                    self.assertRaisesRegex(RuntimeError, "Unexpected" if status == 200 else f"HTTP {status}"),
+                ):
+                    load()
+                api_request.assert_called_once()
+                site.assert_not_called()
+
     def test_task_view_uses_api_first_and_site_fallback(self) -> None:
+        task = {
+            "id": 73,
+            "title": "API",
+            "statement": "# Task statement",
+            "hasPreJudgingScript": True,
+            "publishTestDataDuringCompetition": False,
+            "finalSubmissionLimit": 2,
+        }
         with (
             patch.object(
                 contests,
                 "api_request_text",
-                return_value=(200, '{"task":{"id":"7","title":"API"}}', {}),
+                return_value=(200, json.dumps(task), {}),
             ) as api_request,
             patch.object(contests, "request_text") as site_request,
         ):
-            result = contests.load_task_view(COOKIES, BEARER, "org", "contest", "7")
-        self.assertEqual(result["task"]["title"], "API")
+            result = contests.load_task_view(COOKIES, BEARER, "org", "contest", "73")
+        self.assertEqual(result["task"], task)
         api_request.assert_called_once_with(
-            path="/organization/org/competition/contest/task/7", bearer=BEARER
+            path="/organization/org/competition/contest/task/73", bearer=BEARER
         )
         site_request.assert_not_called()
 
@@ -212,7 +293,7 @@ class ContestRequestTests(unittest.TestCase):
             "routes/task/layout": {"data": {"task": {"id": "7", "title": "Site"}}}
         }
         with (
-            patch.object(contests, "api_request_text", return_value=(404, "", {})),
+            patch.object(contests, "api_request_text", return_value=(405, "", {})),
             patch.object(
                 contests, "request_text", return_value=(200, json.dumps(fallback), {})
             ) as site_request,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -238,10 +239,11 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(slash.wait_timeout, 180)
 
         existing = parser.parse_args(
-            ["submission", "submission-id", "--wait", "--wait-timeout", "45"]
+            ["submission", "submission-id", "--wait", "--wait-timeout", "45", "-m", "partial"]
         )
         self.assertTrue(existing.wait)
         self.assertEqual(existing.wait_timeout, 45)
+        self.assertEqual(existing.mode, "partial")
 
     def test_download_and_submission_list_short_flags(self) -> None:
         parser = cli.build_parser()
@@ -507,7 +509,10 @@ class ContextDispatchTests(unittest.TestCase):
         context = {
             "contest": {"org": "o", "comp": "c"},
             "task": {"id": "1"},
-            "submission": {"id": "selected-id"},
+            "submission": {
+                "id": "selected-id", "username": "alice", "_mode": "complete",
+                "partialTaskScore": 10, "completeTaskScore": 90,
+            },
         }
         with patch.object(cli, "require_auth", return_value=auth), patch.object(
             cli, "load_context", return_value=context
@@ -522,6 +527,7 @@ class ContextDispatchTests(unittest.TestCase):
             org="o",
             comp="c",
             task_id="1",
+            mode="complete",
             wait=True,
             wait_timeout=45,
         )
@@ -531,7 +537,7 @@ class ContextDispatchTests(unittest.TestCase):
         submission_context = {
             "contest": {"org": "o", "comp": "c"},
             "task": {"id": "1"},
-            "submission": {"id": "submission-id"},
+            "submission": {"id": "submission-id", "username": "alice", "_mode": "partial"},
         }
         with patch.object(cli, "require_auth", return_value=auth), patch.object(
             cli, "load_context", return_value=submission_context
@@ -618,7 +624,7 @@ class ContextDispatchTests(unittest.TestCase):
                     "cache": {
                         "submissions": {
                             "org/contest/task": [
-                                {"id": "submission-7", "state": "done", "partialTaskScore": 42}
+                                {"id": "submission-7", "username": "alice", "state": "done", "partialTaskScore": 42}
                             ]
                         }
                     },
@@ -664,7 +670,7 @@ class ContextDispatchTests(unittest.TestCase):
                     **task_context["cache"],
                     "submissions": {
                         "org/contest/backend-task": [
-                            {"id": "submission-7", "state": "done", "partialTaskScore": 42}
+                            {"id": "submission-7", "username": "alice", "state": "done", "partialTaskScore": 42}
                         ]
                     },
                 },
@@ -674,6 +680,50 @@ class ContextDispatchTests(unittest.TestCase):
             self.assertEqual(submission[0], 0)
             self.assertIn("Submission: submission-7", submission[1])
             self.assertIn("Cached verdict", submission[1])
+
+    def test_offline_show_selects_exact_mode_and_does_not_expose_another_account(self) -> None:
+        shared = {"id": "submission-7", "username": "alice", "state": "success", "partialTaskScore": 42}
+        state.save_context({
+            "contest": {"organizationSlug": "org", "competitionSlug": "contest"},
+            "task": {"id": "task"},
+            "submission": {"id": "submission-7", "username": "alice", "_mode": "complete"},
+            "cache": {"submissions": {"org/contest/task": [
+                {**shared, "_mode": "partial"}, {**shared, "_mode": "complete", "completeTaskScore": 84},
+            ]}},
+        })
+        state.save_state({"username": "alice"})
+        with patch.object(cli, "require_auth", side_effect=AssertionError("offline auth")):
+            code, output, _ = invoke(cli.main, ["show", "--offline"])
+            self.assertEqual(code, 0)
+            self.assertIn("submission for alice", output)
+            self.assertIn("Complete Score: 84 / 100", output)
+            code, output, _ = invoke(cli.main, ["show", "--offline", "--json"])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(output)["data"]["mode"], "complete")
+
+            state.save_state({"username": "bob"})
+            code, output, _ = invoke(cli.main, ["ls", "--offline"])
+            self.assertEqual(code, 1)
+            self.assertNotIn("alice", output)
+            code, output, error = invoke(cli.main, ["show", "--offline", "--json"])
+            self.assertEqual((code, output), (1, ""))
+            self.assertNotIn("submission-7", error)
+
+    def test_implicit_submission_is_not_read_or_mutated_after_account_change(self) -> None:
+        state.set_contest({"organizationSlug": "org", "competitionSlug": "contest"})
+        state.set_task("7")
+        state.set_submission({"id": "private-id", "username": "alice", "_mode": "complete"})
+        auth = ({"username": "bob"}, ("", ""), "token")
+        with (
+            patch.object(cli, "require_auth", return_value=auth),
+            patch.object(cli, "cmd_submission", side_effect=AssertionError("stale detail read")),
+            patch.object(cli, "cmd_set_final", side_effect=AssertionError("stale final mutation")),
+        ):
+            for words in (["submission"], ["show"], ["set-final"]):
+                with self.subTest(words=words):
+                    code, output, _ = invoke(cli.main, words)
+                    self.assertEqual(code, 1)
+                    self.assertNotIn("private-id", output)
 
     def test_offline_missing_or_incomplete_cache_has_refresh_guidance(self) -> None:
         state.save_context(

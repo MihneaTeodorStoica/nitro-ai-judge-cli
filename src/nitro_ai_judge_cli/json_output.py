@@ -8,6 +8,7 @@ import sys
 from typing import Any
 
 from . import contests, submissions, state
+from .config import DEFAULT_SUBMISSION_PAGE_SIZE, MAX_PAGINATION_PAGES
 from .diagnostics import collect_diagnostics
 from .play_manager_client import ManagerClient
 
@@ -35,9 +36,7 @@ def _numbered(tasks: list[dict]) -> list[dict]:
 
 
 def _mode(item: dict) -> dict:
-    return {**item, "mode": item.get("mode") or item.get("_mode") or (
-        "complete" if "completeTaskScore" in item and "partialTaskScore" not in item else "partial"
-    )}
+    return {**item, "mode": submissions.submission_mode(item)}
 
 
 def _cached(context: dict, kind: str, key: str) -> list[dict]:
@@ -76,7 +75,14 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
     if command == "use":
         if args.selection or args.clear:
             raise ValueError("use --json is read-only; omit the selection and --clear")
-        envelope["data"] = {key: context.get(key) for key in ("contest", "task", "submission")}
+        selection = context.get("submission")
+        if selection and not submissions.owned_submission_reference(context, submissions.cached_username()):
+            selection = None
+        envelope["data"] = {
+            "contest": context.get("contest"),
+            "task": context.get("task"),
+            "submission": selection,
+        }
         return envelope
     contest = state.selected_contest(context)
     task_id = state.selected_task(context)
@@ -102,11 +108,18 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
             data = items if command == "tasks" else next((item for item in items if str(item.get("id")) == task_id), None)
             if command == "task" and data:
                 data = {**data, **(context.get("task") or {})}
+        elif command == "submissions":
+            snapshot = submissions.cached_submission_snapshot(
+                f"{scope}/{task_id}", submissions.cached_username(), context=context,
+            )
+            if snapshot is None:
+                raise ValueError(f"No cached submissions for {scope}/{task_id} and the current account; refresh without --offline")
+            data = [_mode(item) for item in snapshot[1]]
         else:
-            items = [_mode(item) for item in _cached(context, "submissions", f"{scope}/{task_id}")]
-            data = items if command == "submissions" else next((item for item in items if str(item.get("id")) == submission_id), None)
-            if command == "submission" and data:
-                data = {**data, **(context.get("submission") or {})}
+            selection = submissions.cached_submission_selection(
+                f"{scope}/{task_id}", submissions.cached_username(), context=context,
+            )
+            data = _mode(selection[1]) if selection is not None else None
         if data is None:
             raise ValueError("Selected record is missing from cache; refresh without --offline")
         envelope["data"] = data
@@ -125,7 +138,7 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
     elif command == "tasks":
         org, comp, _ = cli._resolve_contest(getattr(args, "competition", []), context)
         data = _numbered(contests.load_tasks(cookies, bearer, org, comp))
-    elif command in {"task", "submissions"}:
+    elif command == "task":
         org, comp, reference, inherited = cli._resolve_task_target(getattr(args, "targets", []), context)
         tasks = contests.load_tasks(cookies, bearer, org, comp)
         task = (next((item for item in tasks if str(item.get("id")) == reference), None)
@@ -134,31 +147,39 @@ def collect(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(f"Task {reference} not found")
         task_id = str(task["id"])
         number = int(contests.task_number(tasks, task_id))
-        if command == "task":
-            data = {**task, **contests.load_task_view(cookies, bearer, org, comp, task_id).get("task", {}), "number": number}
-        else:
-            mode = getattr(args, "mode", "both")
-            modes = ("partial", "complete") if mode == "both" else (mode,)
-            data = []
-            for mode in modes:
-                items, pages = submissions.load_submissions(
-                    cookies, bearer, org, comp, task_id,
-                    author=getattr(args, "author", None) or submissions.get_username(credentials),
-                    page=getattr(args, "page", None), page_size=getattr(args, "page_size", 20), mode=mode,
-                )
-                data.extend({**item, "mode": mode} for item in items)
+        data = {**task, **contests.load_task_view(cookies, bearer, org, comp, task_id).get("task", {}), "number": number}
+    elif command == "submissions":
+        org, comp, task_id, inherited = cli._resolve_task_target(getattr(args, "targets", []), context)
+        if not inherited:
+            task_id, _ = cli._resolve_task_reference(cookies, bearer, org, comp, task_id)
+        username = submissions.get_username(credentials) or None
+        author = getattr(args, "author", None) or username
+        page = getattr(args, "page", None)
+        page_size = getattr(args, "page_size", DEFAULT_SUBMISSION_PAGE_SIZE)
+        mode = getattr(args, "mode", "both")
+        items = []
+        complete = True
+        for _, rows, last_page in submissions.iter_submission_modes(
+            cookies, bearer, org, comp, task_id, author=author, page=page, page_size=page_size, mode=mode,
+        ):
+            items.extend(rows)
+            complete &= last_page < MAX_PAGINATION_PAGES
+        submissions.cache_submission_query(
+            f"{org}/{comp}/{task_id}", items, username=username, author=author,
+            page=page, page_size=page_size, mode=mode, complete=complete,
+        )
+        data = [_mode(item) for item in items]
     elif command == "submission":
-        reference = getattr(args, "submission_id", None) or submission_id
-        if not reference:
-            raise ValueError("No submission selected")
-        scope = dict(org=getattr(args, "org", None) or (contest[0] if contest else None),
-                     comp=getattr(args, "comp", None) or (contest[1] if contest else None),
-                     task_id=getattr(args, "task_id", None) or task_id)
-        reference = submissions.resolve_submission_id(reference, cookies, bearer, **scope)
+        reference, scope, mode = cli._resolve_submission_target(
+            args, context, submissions.get_username(credentials) if credentials else None,
+        )
+        reference = submissions.resolve_submission_id(reference, cookies, bearer, mode=mode, **scope)
         if getattr(args, "wait", False):
-            data = submissions.poll_submission_feedback(cookies, bearer, reference, timeout=args.wait_timeout, **scope)
+            data = submissions.poll_submission_feedback(
+                cookies, bearer, reference, timeout=args.wait_timeout, mode=mode, **scope,
+            )
         else:
-            data = submissions.load_submission(reference, cookies, bearer, **scope)
+            data = submissions.load_submission(reference, cookies, bearer, mode=mode, **scope)
         data = _mode(data)
     else:
         raise ValueError(f"JSON output is not supported for {command}")

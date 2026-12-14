@@ -52,13 +52,19 @@ from .state import (
     update_cache,
 )
 from .submissions import (
+    cached_submission_selection,
+    cached_submission_snapshot,
+    cached_username,
     cmd_set_final,
     cmd_submission,
     cmd_submissions,
     cmd_submit,
     get_username,
+    owned_submission_reference,
     print_submission_details,
     print_submissions,
+    selected_submission_mode,
+    submission_mode,
 )
 
 
@@ -145,6 +151,25 @@ def _resolve_task_reference(
     return task_id, task_number(tasks, task_id)
 
 
+def _resolve_submission_target(
+    args: argparse.Namespace, context: dict[str, Any], username: str | None,
+) -> tuple[str, dict[str, str | None], str | None]:
+    reference = getattr(args, "submission_id", None) or owned_submission_reference(context, username)
+    if not reference:
+        raise ValueError("no submission selected; run `naij ls` and `naij use`")
+    contest = selected_contest(context) or (None, None)
+    task_id = selected_task(context)
+    scope = {
+        "org": getattr(args, "org", None) or contest[0],
+        "comp": getattr(args, "comp", None) or contest[1],
+        "task_id": getattr(args, "task_id", None) or task_id,
+    }
+    mode = getattr(args, "mode", None)
+    if mode is None and (scope["org"], scope["comp"], scope["task_id"]) == (*contest, task_id):
+        mode = selected_submission_mode(context, reference, username)
+    return reference, scope, mode
+
+
 def _context_error(error: ValueError) -> int:
     print(f"Error: {error}")
     return 1
@@ -167,7 +192,9 @@ def _play_onboarding() -> int:
 def _show_context(context: dict[str, Any]) -> int:
     contest = selected_contest(context)
     task = selected_task(context)
-    submission = selected_submission(context)
+    submission = (
+        owned_submission_reference(context, cached_username()) if context.get("submission") else None
+    )
     print(f"Contest: {contest[0]}/{contest[1]}" if contest else "Contest: (none)")
     if task is None:
         print("Task: (none)")
@@ -299,20 +326,17 @@ def _dispatch_offline(args: argparse.Namespace) -> int:
             print_tasks(items)
             return 0
         key = f"{contest[0]}/{contest[1]}/{task_id}"
-        items = _cache_entry(context, "submissions", key)
-        if items is None:
+        snapshot = cached_submission_snapshot(key, cached_username(), context=context)
+        if snapshot is None:
             return _offline_error(
-                f"no cached submissions are available for {key}", "naij ls"
+                f"no cached submissions are available for {key} and the current account", "naij ls"
             )
-        print("[cached; freshness unavailable]")
+        owner, items = snapshot
+        print(f"[cached; freshness unavailable] submissions for {owner}")
         if not items:
             print_submissions([], "partial")
         for item in items:
-            mode = str(
-                item.get("_mode")
-                or ("complete" if "completeTaskScore" in item else "partial")
-            )
-            print_submissions([item], mode)
+            print_submissions([item], submission_mode(item))
         return 0
 
     if not contest:
@@ -324,24 +348,14 @@ def _dispatch_offline(args: argparse.Namespace) -> int:
                 "the selected submission has no task context", "naij use"
             )
         key = f"{contest[0]}/{contest[1]}/{task_id}"
-        items = _cache_entry(context, "submissions", key)
-        submission = next(
-            (
-                item
-                for item in items or []
-                if str(item.get("id")) == submission_id
-            ),
-            None,
-        )
-        if submission is None:
+        selection = cached_submission_selection(key, cached_username(), context=context)
+        if selection is None:
             return _offline_error(
-                f"submission {submission_id} is missing from the cached {key} list",
+                f"the selected submission is missing from the cached {key} list for the current account",
                 "naij show",
             )
-        selected = context.get("submission")
-        if isinstance(selected, dict) and str(selected.get("id")) == submission_id:
-            submission = {**submission, **selected}
-        print("[cached; freshness unavailable]")
+        owner, submission = selection
+        print(f"[cached; freshness unavailable] submission for {owner}")
         print_submission_details(submission)
         return 0
 
@@ -526,6 +540,7 @@ def build_parser() -> argparse.ArgumentParser:
     submission.add_argument("--org")
     submission.add_argument("--comp")
     submission.add_argument("--task-id")
+    submission.add_argument("-m", "--mode", choices=("partial", "complete"))
     submission.add_argument("-w", "--wait", action="store_true")
     submission.add_argument("--wait-timeout", type=positive_seconds, default=180)
 
@@ -642,10 +657,11 @@ def _dispatch_authenticated(args: argparse.Namespace) -> int:
         else:
             result = cmd_submissions(
                 cookies, bearer, org, comp, task_id,
-                author=args.author or get_username(state),
+                author=args.author or get_username(state) or None,
                 page=args.page,
                 page_size=args.page_size,
                 mode=args.mode,
+                username=get_username(state) or None,
             )
         if result and inherited:
             print(
@@ -655,23 +671,20 @@ def _dispatch_authenticated(args: argparse.Namespace) -> int:
         return result
 
     if args.cmd == "submission":
-        submission_id = args.submission_id or selected_submission(context)
-        if not submission_id:
-            return _context_error(ValueError("no submission selected; run `naij ls` and `naij use`"))
-        contest = selected_contest(context)
+        try:
+            submission_id, scope, mode = _resolve_submission_target(
+                args, context, get_username(state) if state else None,
+            )
+        except ValueError as exc:
+            return _context_error(exc)
         return cmd_submission(
-            cookies,
-            bearer,
-            submission_id,
-            org=args.org or (contest[0] if contest else None),
-            comp=args.comp or (contest[1] if contest else None),
-            task_id=args.task_id or selected_task(context),
-            wait=args.wait,
-            wait_timeout=args.wait_timeout,
+            cookies, bearer, submission_id, **scope, mode=mode,
+            wait=args.wait, wait_timeout=args.wait_timeout,
         )
 
     if args.cmd in {"set-final", "unset-final"}:
-        submission_id = args.submission_id or selected_submission(context)
+        username = get_username(state) if state else None
+        submission_id = args.submission_id or owned_submission_reference(context, username)
         if not submission_id:
             return _context_error(ValueError("no submission selected; run `naij ls` and `naij use`"))
         contest = selected_contest(context)
@@ -683,6 +696,7 @@ def _dispatch_authenticated(args: argparse.Namespace) -> int:
             org=contest[0] if contest else None,
             comp=contest[1] if contest else None,
             task_id=selected_task(context),
+            username=username,
         )
 
     if args.cmd == "ls":
@@ -693,16 +707,18 @@ def _dispatch_authenticated(args: argparse.Namespace) -> int:
         if task_id is None:
             result = cmd_tasks(cookies, bearer, contest[0], contest[1])
         else:
+            username = get_username(state) or None
             result = cmd_submissions(
                 cookies,
                 bearer,
                 contest[0],
                 contest[1],
                 task_id,
-                author=get_username(state),
+                author=username,
                 page=None,
                 page_size=DEFAULT_SUBMISSION_PAGE_SIZE,
                 mode="both",
+                username=username,
             )
         if result:
             print("Hint: refresh the selection with `naij use`.")
@@ -713,12 +729,13 @@ def _dispatch_authenticated(args: argparse.Namespace) -> int:
         task_id = selected_task(context)
         submission_id = selected_submission(context)
         if submission_id:
-            result = cmd_submission(
-                cookies, bearer, submission_id,
-                org=contest[0] if contest else None,
-                comp=contest[1] if contest else None,
-                task_id=task_id,
-            )
+            try:
+                reference, scope, mode = _resolve_submission_target(
+                    args, context, get_username(state) if state else None,
+                )
+            except ValueError as exc:
+                return _context_error(exc)
+            result = cmd_submission(cookies, bearer, reference, **scope, mode=mode)
             if result:
                 print("Hint: refresh the selection with `naij use`.")
             return result

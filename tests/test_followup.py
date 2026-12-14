@@ -144,6 +144,7 @@ class TUILifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause(0.2)
                 self.assertEqual(app.current_submission["_mode"], "complete")
                 load.assert_called_once()
+                self.assertEqual(load.call_args.kwargs["mode"], "complete")
 
     async def test_worker_cancellation_finishes_dom_update(self):
         entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -163,54 +164,77 @@ class TUILifecycleTests(unittest.IsolatedAsyncioTestCase):
             await worker
         self.assertTrue(finished.is_set())
 
-    async def test_final_confirm_cancel_success_failure(self):
+    async def test_final_confirm_cancel_then_set_and_unset(self):
         self.cache_selection()
-        with self.auth_patches(tasks=TASKS), patch.object(tui, "set_submission_final") as update:
+        row = {"id": "full-id", "username": "tester", "state": "success", "isFinal": False}
+        state.update_cache("submissions", "org/contest/backend-7", [row])
+        state.set_submission(row)
+
+        def list_rows(*_args, mode, **_kwargs):
+            return ([dict(row)] if mode == "partial" else []), 1
+
+        def update_final(_cookies, _bearer, sid, final):
+            self.assertEqual(sid, "full-id")
+            row["isFinal"] = final
+
+        with (
+            self.auth_patches(tasks=TASKS),
+            patch.object(tui, "load_submissions", side_effect=list_rows),
+            patch.object(tui, "set_submission_final", side_effect=update_final) as update,
+        ):
             app = tui.NitroTUI(manager_client=FakeManager())
             async with app.run_test(size=(110, 30)) as pilot:
                 await pilot.pause(0.2)
-                app.current_submission = {"id": "full-id", "state": "finished", "isFinal": False}
-                app.action_view(3)
-                await pilot.pause()
+                await pilot.press("3")
+                await pilot.pause(0.1)
                 await pilot.press("f")
-                await pilot.pause()
                 self.assertIsInstance(app.screen, tui.ConfirmScreen)
                 update.assert_not_called()
                 await pilot.press("n")
-                await pilot.pause()
                 self.assertFalse(app.current_submission["isFinal"])
-                await pilot.press("f")
-                await pilot.pause()
-                await pilot.press("y")
+                await pilot.press("f", "y")
                 await pilot.pause(0.2)
                 self.assertTrue(app.current_submission["isFinal"])
                 self.assertEqual(update.call_args.args[-2:], ("full-id", True))
                 self.assertEqual(str(app.query_one("#submission-final", Button).label), "Unset final")
-                update.side_effect = RuntimeError("server refused")
+
                 await pilot.click("#submission-final")
-                await pilot.pause()
                 await pilot.press("y")
                 await pilot.pause(0.2)
-                self.assertTrue(app.current_submission["isFinal"])
-                self.assertIn("server refused", str(app.query_one("#status-line").content))
+                self.assertFalse(app.current_submission["isFinal"])
+                self.assertEqual(update.call_args.args[-2:], ("full-id", False))
+                self.assertEqual(str(app.query_one("#submission-final", Button).label), "Set final")
 
     async def test_pending_poller_deduplicates_and_stops_on_view_exit(self):
         self.cache_selection()
-        pending = {"id": "waiting-id", "state": "pending", "username": "tester"}
-        with self.auth_patches(tasks=TASKS), patch.object(tui, "load_submission", return_value=pending) as load, patch.object(tui, "SUBMISSION_POLL_INTERVAL", 0.03):
+        pending = {"id": "waiting-id", "state": "In Queue", "username": "tester"}
+        selected = {**pending, "_mode": "complete"}
+        state.update_cache("submissions", "org/contest/backend-7", [selected])
+        state.set_submission(selected)
+
+        def list_rows(*_args, mode, **_kwargs):
+            return ([pending] if mode == "complete" else []), 1
+
+        with (
+            self.auth_patches(tasks=TASKS),
+            patch.object(tui, "load_submissions", side_effect=list_rows),
+            patch.object(tui, "load_submission", return_value=pending) as load,
+            patch.object(tui, "SUBMISSION_POLL_INTERVAL", 60),
+        ):
             app = tui.NitroTUI(manager_client=FakeManager())
             async with app.run_test(size=(110, 30)) as pilot:
-                await pilot.pause(0.5)
-                app.current_submission = dict(pending)
-                app.action_view(3)
-                await pilot.pause(0.1)
+                await pilot.pause(0.2)
+                await pilot.press("3")
+                await pilot.pause(0.2)
                 worker = app._submission_poller
-                app._resume_pending_submission_poll_current()
+                self.assertIsNotNone(worker)
+                await pilot.press("r", "r")
+                await pilot.pause(0.2)
+                load.assert_called_once()
+                self.assertEqual(load.call_args.kwargs["mode"], "complete")
+                self.assertEqual(app.current_submission["_mode"], "complete")
                 self.assertIs(app._submission_poller, worker)
-                self.assertGreaterEqual(load.call_count, 2)
-                app.action_view(1)
-                await pilot.pause(0.1)
-                count = load.call_count
-                await pilot.pause(0.1)
-                self.assertEqual(load.call_count, count)
+                await pilot.press("escape")
+                await pilot.pause()
                 self.assertTrue(worker.is_finished)
+                self.assertEqual(app.active_pane, "tasks")

@@ -14,7 +14,19 @@ import urllib.parse
 import zipfile
 from typing import Any
 
-from .api import api_request_bytes, api_request_text, body_json, error_preview, int_payload, list_payload, parse_singlefetch, request, request_text
+from .api import (
+    allows_public_fallback,
+    api_request_bytes,
+    api_request_text,
+    body_json,
+    error_preview,
+    header_value,
+    int_payload,
+    list_payload,
+    parse_singlefetch,
+    request,
+    request_text,
+)
 from .config import BASE_URL, DEFAULT_PAGE_SIZE, TASK_FILE_CATEGORIES, DEFAULT_TASK_FILE_CATEGORIES, TASK_FILE_PAGE_LABELS, MAX_PAGINATION_PAGES
 from .state import update_cache
 from .ui import _start_spinner, _stop_spinner, format_datetime_ms
@@ -215,6 +227,25 @@ def task_has_statement(
     task = payload["task"]
     return bool(task.get("statement"))
 
+def _site_loader_data(body: str, route: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    data = parse_singlefetch(body)
+    root = data[0] if isinstance(data, list) and data else data
+    layout = root.get(route) if isinstance(root, dict) else None
+    loader = layout.get("data") if isinstance(layout, dict) else None
+    if not isinstance(loader, dict):
+        raise RuntimeError("Could not parse response")
+    return loader, root
+
+
+def _quoted_contest(org: str, comp: str) -> tuple[str, str]:
+    return urllib.parse.quote(org, safe=""), urllib.parse.quote(comp, safe="")
+
+
+def _has_task_id(task: Any) -> bool:
+    task_id = task.get("id") if isinstance(task, dict) else None
+    return type(task_id) is int or (isinstance(task_id, str) and bool(task_id))
+
+
 def load_competitions_page(
     cookies: tuple[str, str],
     bearer: str,
@@ -224,48 +255,40 @@ def load_competitions_page(
     featured: bool | None,
 ) -> tuple[list[dict[str, Any]], int]:
     featured_value = None if featured is None else ("true" if featured else "false")
-    status, body, _ = api_request_text(
-        path="/competitions",
-        bearer=bearer,
-        params={"page": page, "page_size": page_size, "featured": featured_value},
+    params = {"page": page, "page_size": page_size, "featured": featured_value}
+    status, body, headers = api_request_text(
+        path="/competitions", bearer=bearer, params=params,
     )
     if status == 200:
         data = body_json(body)
         competitions = list_payload(data, "competitions", "items", "data")
-        if competitions is not None:
+        if competitions is None or not all(isinstance(item, dict) and item for item in competitions):
+            raise RuntimeError("Unexpected competition data from Judge API")
+        try:
+            last_page = int(header_value(headers, "x-pagination-pagecount") or "0")
+        except ValueError:
+            last_page = 0
+        if last_page <= 0:
             last_page = int_payload(
-                data,
-                "lastPage",
-                "last_page",
-                "totalPages",
-                "total_pages",
-                default=0,
+                data, "lastPage", "last_page", "totalPages", "total_pages", default=0,
             )
-            if not last_page and len(competitions) < page_size:
-                last_page = page
-            return competitions, last_page
+        if not last_page and len(competitions) < page_size:
+            last_page = page
+        return competitions, last_page
+    if not allows_public_fallback(status):
+        raise RuntimeError(f"HTTP {status}: {error_preview(body)}")
 
     status, body, _ = request_text(
-        path="/competitions.data",
-        cookies=cookies,
-        params={"page": page, "page_size": page_size, "featured": featured_value},
+        path="/competitions.data", cookies=cookies, params=params,
     )
     if status != 200:
         raise RuntimeError(f"HTTP {status}: {error_preview(body)}")
 
-    data = parse_singlefetch(body)
-    if data is None:
-        raise RuntimeError("Could not parse response")
-
-    root = data[0] if isinstance(data, list) and data else data
-    competitions_data = (root.get("routes/competitions/index") or {}).get("data", {})
-    competitions = (
-        competitions_data.get("competitions") or competitions_data.get("items") or []
-    )
-    last_page = competitions_data.get("lastPage") or 1
-    if not isinstance(competitions, list):
+    loader, _ = _site_loader_data(body, "routes/competitions/index")
+    competitions = list_payload(loader, "competitions", "items")
+    if competitions is None or not all(isinstance(item, dict) and item for item in competitions):
         raise RuntimeError("Unexpected competition data")
-    return competitions, int(last_page)
+    return competitions, int_payload(loader, "lastPage")
 
 def load_competitions(
     cookies: tuple[str, str],
@@ -354,15 +377,18 @@ def cmd_contests(
 def load_tasks(
     cookies: tuple[str, str], bearer: str, org: str, comp: str
 ) -> list[dict[str, Any]]:
+    org, comp = _quoted_contest(org, comp)
     status, body, _ = api_request_text(
         path=f"/organization/{org}/competition/{comp}/tasks",
         bearer=bearer,
     )
     if status == 200:
-        data = body_json(body)
-        tasks = list_payload(data, "tasks", "items", "data")
-        if tasks is not None:
-            return tasks
+        tasks = list_payload(body_json(body), "tasks", "items", "data")
+        if tasks is None or not all(_has_task_id(task) for task in tasks):
+            raise RuntimeError("Unexpected task list from Judge API")
+        return tasks
+    if not allows_public_fallback(status):
+        raise RuntimeError(f"HTTP {status}: {error_preview(body)}")
 
     status, body, _ = request_text(
         path=f"/competitions/{org}/{comp}.data",
@@ -370,15 +396,11 @@ def load_tasks(
     )
     if status != 200:
         raise RuntimeError(f"HTTP {status}: {error_preview(body)}")
-    data = parse_singlefetch(body)
-    if data is None:
-        raise RuntimeError("Could not parse response")
-    root = data[0] if isinstance(data, list) and data else data
-    competition_layout = (root.get("routes/competition/layout") or {}).get("data", {})
-    task_list = competition_layout.get("taskList") or []
-    if not isinstance(task_list, list):
-        raise RuntimeError("Could not parse response")
-    return task_list
+    loader, _ = _site_loader_data(body, "routes/competition/layout")
+    tasks = loader.get("taskList")
+    if not isinstance(tasks, list) or not all(_has_task_id(task) for task in tasks):
+        raise RuntimeError("Unexpected task list")
+    return tasks
 
 def find_task(tasks: list[dict[str, Any]], token: str) -> dict[str, Any] | None:
     if token.isdigit() and 1 <= int(token) <= len(tasks):
@@ -422,37 +444,33 @@ def cmd_tasks(cookies: tuple[str, str], bearer: str, org: str, comp: str) -> int
 def load_task_view(
     cookies: tuple[str, str], bearer: str, org: str, comp: str, task_id: str
 ) -> dict[str, Any]:
+    org, comp = _quoted_contest(org, comp)
+    route_id = urllib.parse.quote(str(task_id), safe="")
     status, body, _ = api_request_text(
-        path=f"/organization/{org}/competition/{comp}/task/{task_id}",
+        path=f"/organization/{org}/competition/{comp}/task/{route_id}",
         bearer=bearer,
     )
     if status == 200:
         parsed = body_json(body)
-        if isinstance(parsed, dict):
-            task = (
-                parsed.get("task") if isinstance(parsed.get("task"), dict) else parsed
-            )
-            if task:
-                return {"task": task, "loader": parsed, "root": parsed}
+        task = parsed.get("task", parsed) if isinstance(parsed, dict) else None
+        if not _has_task_id(task) or str(task["id"]) != str(task_id):
+            raise RuntimeError("Unexpected task detail from Judge API")
+        return {"task": task, "loader": parsed, "root": parsed}
+    if not allows_public_fallback(status):
+        raise RuntimeError(f"HTTP {status}: {error_preview(body)}")
 
     status, body, _ = request_text(
-        path=f"/competitions/{org}/{comp}/{task_id}/view.data",
+        path=f"/competitions/{org}/{comp}/{route_id}/view.data",
         cookies=cookies,
     )
     if status != 200:
         raise RuntimeError(f"HTTP {status}: {error_preview(body)}")
 
-    data = parse_singlefetch(body)
-    if data is None:
-        raise RuntimeError("Could not parse response")
-
-    root = data[0] if isinstance(data, list) and data else data
-    task_layout = root.get("routes/task/layout", {})
-    loader_data = task_layout.get("data", {})
-    task = loader_data.get("task") or {}
-    if not isinstance(task, dict) or not task:
+    loader, root = _site_loader_data(body, "routes/task/layout")
+    task = loader.get("task")
+    if not _has_task_id(task) or str(task["id"]) != str(task_id):
         raise RuntimeError("Task not found")
-    return {"task": task, "loader": loader_data, "root": root}
+    return {"task": task, "loader": loader, "root": root}
 
 def print_task(task_id: str, task: dict[str, Any]) -> None:
     print(f"# {task.get('title') or task_id}")

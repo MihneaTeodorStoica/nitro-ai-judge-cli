@@ -152,7 +152,7 @@ class ShellContextTests(unittest.TestCase):
                     },
                     "tasks": {"org/contest": [{"id": "task"}]},
                     "submissions": {
-                        "org/contest/task": [{"id": "submission-3"}]
+                        "org/contest/task": [{"id": "submission-3", "username": "tester"}]
                     },
                 }
             }
@@ -182,7 +182,7 @@ class ShellContextTests(unittest.TestCase):
                     },
                     "tasks": {"CeoAI/Open": [{"id": "Forecast"}]},
                     "submissions": {
-                        "CeoAI/Open/Forecast": [{"id": "submission-ABC123"}]
+                        "CeoAI/Open/Forecast": [{"id": "submission-ABC123", "username": "tester"}]
                     },
                 }
             }
@@ -192,6 +192,23 @@ class ShellContextTests(unittest.TestCase):
         self.assertTrue(shell._entity_select("forecast"))
         self.assertTrue(shell._entity_select("abc123"))
         self.assertEqual(state.selected_submission(), "submission-ABC123")
+
+    def test_submission_selection_keeps_mode_and_respects_account_scope(self) -> None:
+        partial = {"id": "same-submission", "username": "tester", "_mode": "partial"}
+        complete = {**partial, "_mode": "complete"}
+        state.set_contest({"organizationSlug": "org", "competitionSlug": "contest"})
+        state.set_task({"id": "task"})
+        state.update_cache("submissions", "org/contest/task", [partial, complete])
+        state.save_state({"username": "tester", "access_token": "fixture"})
+        self.assertTrue(shell._numeric_select("2"))
+        self.assertTrue(shell._entity_select("SAME-SUBMISSION"))
+        self.assertEqual(state.load_context()["submission"]["_mode"], "complete")
+
+        shell._back()
+        state.save_state({"username": "another", "access_token": "fixture"})
+        self.assertFalse(shell._numeric_select("1"))
+        self.assertFalse(shell._entity_select("same-submission"))
+        self.assertIsNone(state.selected_submission())
 
 
 @unittest.skipIf(shell.readline is None, "readline is unavailable")

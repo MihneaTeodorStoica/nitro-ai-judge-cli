@@ -19,6 +19,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.theme import Theme
+from textual.worker import Worker
 from textual.widgets import (
     Button,
     Footer,
@@ -44,7 +45,7 @@ from .api import (
     refresh_saved_tokens,
     save_token_state,
 )
-from .config import DEFAULT_SUBMISSION_PAGE_SIZE, runtime
+from .config import DEFAULT_SUBMISSION_PAGE_SIZE, MAX_PAGINATION_PAGES, runtime
 from .contests import (
     download_task_data,
     load_competitions,
@@ -59,26 +60,33 @@ from .state import (
     cached_items,
     load_context,
     load_state,
+    mutate_context,
     selected_contest,
-    selected_submission,
     selected_task,
     set_contest,
-    set_submission,
     set_task,
     update_cache,
 )
 from .submissions import (
+    _submission_id,
+    cache_submission_query,
+    cached_owned_submissions,
     create_submission,
+    get_username,
     load_submission,
     load_submissions,
+    owned_submissions,
     set_submission_final,
+    submission_mode,
+    submission_owner,
+    submission_pending,
     submission_score,
+    update_cached_submission_final,
 )
 from .ui import format_datetime_ms
 from .tui_paths import PathFormScroll, PathInput, expand_path
 
 
-PENDING_STATES = {"created", "in queue", "pending", "processing", "queued", "running"}
 SUBMISSION_POLL_INTERVAL = 3.0
 TUI_CONTEST_PAGE_SIZE = 100
 ACCENT = "#E57C5D"
@@ -139,10 +147,8 @@ def task_label(task: dict[str, Any], number: int) -> Text:
 
 
 def submission_label(submission: dict[str, Any]) -> str:
-    mode = str(submission.get("_mode") or (
-        "complete" if "completeTaskScore" in submission and "partialTaskScore" not in submission else "partial"
-    ))
-    short_id = str(submission.get("id") or "?").split("-")[-1]
+    mode = submission_mode(submission)
+    short_id = (_submission_id(submission) or "?").split("-")[-1]
     state = str(submission.get("state") or "unknown")
     final = " · final" if submission.get("isFinal") else ""
     return (
@@ -153,8 +159,8 @@ def submission_label(submission: dict[str, Any]) -> str:
 
 def submission_details(submission: dict[str, Any]) -> str:
     lines = [
-        f"Submission: {submission.get('id') or '?'}",
-        f"User: {submission.get('username') or '?'}",
+        f"Submission: {_submission_id(submission) or '?'}",
+        f"User: {submission_owner(submission) or '?'}",
         f"Time: {format_datetime_ms(submission.get('timestamp'))}",
         f"State: {submission.get('state') or '?'}",
         f"Final: {'yes' if submission.get('isFinal') else 'no'}",
@@ -244,16 +250,22 @@ def _auth_failure(exc: BaseException) -> bool:
     if isinstance(exc, (AuthenticationRedirect, AuthenticationRequired)):
         return True
     message = str(exc).casefold()
-    return "http 401" in message or "authentication required" in message
+    return message == "http 401" or message.startswith("http 401:")
 
 
 def _load_submission_with_auth(
     cookies: tuple[str, str],
     bearer: str,
     submission_id: str,
-    **kwargs: Any,
+    *,
+    org: str,
+    comp: str,
+    task_id: str,
+    mode: str,
 ) -> dict[str, Any]:
-    return load_submission(submission_id, cookies, bearer, **kwargs)
+    return load_submission(
+        submission_id, cookies, bearer, org=org, comp=comp, task_id=task_id, mode=mode,
+    )
 
 
 async def _finish_dom_update(update: Any) -> None:
@@ -310,6 +322,17 @@ class LoginRequired(RuntimeError):
     """The TUI must ask the user to authenticate."""
 
 
+async def _write_credentials(function: Callable[..., Any], *args: Any) -> Any:
+    # A cancelled caller must not release the session lock while its thread
+    # can still write old credentials over a new login.
+    task = asyncio.create_task(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
 class TUIAuthSession:
     """Own and refresh the TUI's bearer/cookie pair."""
 
@@ -318,11 +341,16 @@ class TUIAuthSession:
         self.cookies = ("", "")
         self.bearer = ""
         self.generation = 0
+        self.account_generation = 0
         self._refresh_lock = asyncio.Lock()
         if state:
             self.install(state)
 
-    def install(self, state: dict[str, Any]) -> None:
+    @property
+    def username(self) -> str:
+        return get_username(self.state)
+
+    def _set_credentials(self, state: dict[str, Any]) -> None:
         auth = get_auth(state)
         if not auth:
             raise LoginRequired("Saved login has no usable access token.")
@@ -331,44 +359,86 @@ class TUIAuthSession:
         self.bearer = auth[2]
         self.generation += 1
 
-    async def _refresh(self, failed_generation: int) -> None:
+    def install(self, state: dict[str, Any]) -> None:
+        self._set_credentials(state)
+        self.account_generation += 1
+
+    def clear(self) -> None:
+        self.state = None
+        self.cookies = ("", "")
+        self.bearer = ""
+        self.generation += 1
+        self.account_generation += 1
+
+    def _check_account(self, account_generation: int) -> None:
+        if self.account_generation != account_generation:
+            raise asyncio.CancelledError
+
+    async def restore(self, state: dict[str, Any]) -> dict[str, Any] | None:
+        account = self.account_generation
         async with self._refresh_lock:
+            self._check_account(account)
+            try:
+                return await _write_credentials(ensure_fresh_state, state)
+            finally:
+                self._check_account(account)
+
+    async def save_login(self, tokens: dict[str, Any], username: str) -> None:
+        async with self._refresh_lock:
+            await _write_credentials(save_token_state, tokens, username)
+
+    async def _refresh(self, account: int, failed_generation: int) -> None:
+        async with self._refresh_lock:
+            self._check_account(account)
             if self.generation != failed_generation:
                 return
             if not self.state:
                 raise LoginRequired("Sign in to continue.")
             try:
-                refreshed = await asyncio.to_thread(
-                    refresh_saved_tokens, self.state
-                )
+                refreshed = await _write_credentials(refresh_saved_tokens, self.state)
             except Exception as exc:
                 raise LoginRequired("Session refresh failed. Sign in again.") from exc
-            if not refreshed:
+            finally:
+                self._check_account(account)
+            if not refreshed or self.username != get_username(refreshed):
                 raise LoginRequired("Session expired. Sign in again.")
-            self.install(refreshed)
+            self._set_credentials(refreshed)
 
     async def call(
         self,
         function: Callable[..., Any],
         *args: Any,
+        retry_auth_redirect: bool = True,
         **kwargs: Any,
     ) -> Any:
         if not self.state or not self.bearer:
             raise LoginRequired("Sign in to continue.")
-        failed_generation = self.generation
-        cookies, bearer = self.cookies, self.bearer
+        account, generation = self.account_generation, self.generation
+
+        async def request() -> Any:
+            self._check_account(account)
+            try:
+                return await asyncio.to_thread(
+                    function, self.cookies, self.bearer, *args, **kwargs
+                )
+            finally:
+                self._check_account(account)
+
         try:
-            return await asyncio.to_thread(
-                function, cookies, bearer, *args, **kwargs
-            )
+            return await request()
         except Exception as exc:
-            if not _auth_failure(exc):
-                raise
-        await self._refresh(failed_generation)
-        try:
-            return await asyncio.to_thread(
-                function, self.cookies, self.bearer, *args, **kwargs
+            # Mutations may retry a definite rejection, never an ambiguous
+            # login redirect or an error message that happens to mention 401.
+            retry = (
+                _auth_failure(exc)
+                if retry_auth_redirect
+                else isinstance(exc, AuthenticationRequired)
             )
+            if not retry:
+                raise
+        await self._refresh(account, generation)
+        try:
+            return await request()
         except Exception as exc:
             if _auth_failure(exc):
                 raise LoginRequired(
@@ -399,6 +469,24 @@ class _EntityFilterEdit:
     original_value: str
     original_highlight: tuple[str, ...] | None
     highlight: tuple[str, ...] | None
+
+
+@dataclass(frozen=True)
+class _SubmissionTask:
+    username: str
+    account_generation: int
+    contest_generation: int
+    task_generation: int
+    org: str
+    comp: str
+    task_id: str
+
+
+@dataclass(frozen=True)
+class _SubmissionSelection:
+    task: _SubmissionTask
+    key: tuple[str, str]
+    generation: int
 
 
 class LoginScreen(ModalScreen[dict[str, Any] | None]):
@@ -457,16 +545,11 @@ class LoginScreen(ModalScreen[dict[str, Any] | None]):
             result = await asyncio.to_thread(do_login, username, password)
             if not result.get("success") or not result.get("tokens"):
                 raise RuntimeError(str(result.get("error") or "Login failed"))
-            await asyncio.to_thread(
-                save_token_state,
-                result["tokens"],
-                result.get("username") or username,
-            )
-            state = await asyncio.to_thread(load_state)
-            if not state or not get_auth(state):
-                raise RuntimeError("Login response did not contain usable credentials")
             password_input.value = ""
-            self.dismiss(state)
+            self.dismiss({
+                "tokens": result["tokens"],
+                "username": result.get("username") or username,
+            })
         except Exception as exc:
             password_input.value = ""
             error.add_class("-error")
@@ -1217,6 +1300,16 @@ class NitroTUI(App[int]):
         self.submissions: list[dict[str, Any]] = []
         self.visible_submissions: list[dict[str, Any]] = []
         self._owned_submission_count = 0
+        self._known_username = ""
+        self._submissions_stale = True
+        self._unlisted_submission = False
+        self._submission_list_request: _SubmissionTask | None = None
+        self._submission_list_worker: Worker | None = None
+        self._submission_detail_request: _SubmissionSelection | None = None
+        self._submission_detail_worker: Worker | None = None
+        self._submission_poll_key: _SubmissionSelection | None = None
+        self._submission_poller: Worker | None = None
+        self._submission_final_busy = False
         self._entity_filter: _EntityFilterEdit | None = None
         self._entity_render_lock = asyncio.Lock()
         self._rendered_filters: dict[str, str] = {}
@@ -1282,7 +1375,9 @@ class NitroTUI(App[int]):
                         with Horizontal(id="submission-actions"):
                             yield Static(
                                 "Your submissions",
+                                id="submission-title",
                                 classes="section-title",
+                                markup=False,
                             )
                             yield Button(
                                 "New submission",
@@ -1395,18 +1490,7 @@ class NitroTUI(App[int]):
                     None,
                 )
                 if self.current_task:
-                    self.submissions = cached_items(
-                        "submissions", self.task_cache_key
-                    )
-                    submission_id = selected_submission(context)
-                    self.current_submission = next(
-                        (
-                            item
-                            for item in self.submissions
-                            if str(item.get("id")) == str(submission_id)
-                        ),
-                        None,
-                    )
+                    self._restore_submission_cache(context)
                     self._render_task_overview(self.current_task)
         self._update_header()
         if self.contests or self.tasks:
@@ -1441,16 +1525,35 @@ class NitroTUI(App[int]):
             and str(self.current_task.get("id")) == task_id
         )
 
+    def _stop_submission_reads(self) -> None:
+        self._stop_submission_poll()
+        if self._submission_detail_worker is not None:
+            self._submission_detail_worker.cancel()
+            self._submission_detail_worker = None
+        self._submission_detail_request = None
+
+    def _stop_submission_list_refresh(self) -> None:
+        if self._submission_list_worker is not None:
+            self._submission_list_worker.cancel()
+            self._submission_list_worker = None
+        self._submission_list_request = None
+
     def _clear_submission_context(self) -> None:
-        self.workers.cancel_group(self, "submission-poll")
+        self._stop_submission_reads()
+        self._stop_submission_list_refresh()
         self.submission_generation += 1
         self.current_submission = None
         self.submissions = []
         self.visible_submissions = []
         self._owned_submission_count = 0
+        self._unlisted_submission = False
+        self._submissions_stale = True
         self._rendered_filters.pop("submission-filter", None)
         self.submission_focus = "list"
         self.query_one("#submission-detail", Static).update("Select a submission.")
+        self._update_submission_title()
+        if self.active_view == 3:
+            self.render_submissions_worker()
 
     def _clear_task_context(self) -> None:
         self.task_generation += 1
@@ -1621,7 +1724,7 @@ class NitroTUI(App[int]):
             elif field.id == "task-filter":
                 await self.render_tasks()
             else:
-                await self.render_submissions(preview=True)
+                await self.render_submissions()
 
     @work(group="task-render", exclusive=True)
     async def render_tasks_worker(self) -> None:
@@ -1716,8 +1819,7 @@ class NitroTUI(App[int]):
         self.categories = []
         self.query_one("#data-content", Static).update("Loading task data…")
         self.current_task = task
-        set_task(task)
-        self.submissions = cached_items("submissions", self.task_cache_key)
+        self._restore_submission_cache(set_task(task))
         self.active_view = 1
         self.active_pane = "right"
         self._render_task_overview(task)
@@ -1782,70 +1884,103 @@ class NitroTUI(App[int]):
         ]
         self._render_view_nav()
         if self.active_view != 3:
-            self.workers.cancel_group(self, "submission-poll")
+            self._stop_submission_reads()
+            self._stop_submission_list_refresh()
         if self.active_view != 4:
             self._pause_logs()
         elif self.current_contest:
             self._render_play_operation()
         if self.active_view == 3:
-            self._resume_pending_submission_poll_current()
             self.render_submissions_worker()
-            if self.current_task and self.session.state:
-                self.refresh_submissions()
+            self.refresh_submissions()
         elif self.active_view == 4 and self.current_contest:
             self.refresh_play_status()
 
+    async def _adopt_submission_owner(self, username: str) -> None:
+        if not username or username == self._known_username:
+            return
+        account = self.session.account_generation
+        async with self._entity_render_lock:
+            if account != self.session.account_generation:
+                return
+            self._known_username = username
+            if self.current_task:
+                self._restore_submission_cache(load_context())
+                await self._render_submissions()
+
+    async def _connected(self, state: dict[str, Any], message: str, kind: str = "") -> None:
+        username = get_username(state)
+        if not username:
+            raise LoginRequired("Saved login does not identify an account.")
+        account = self.session.account_generation
+        await self._adopt_submission_owner(username)
+        if account != self.session.account_generation:
+            return
+        self.session.install(state)
+        self._update_header()
+        self._update_final_button()
+        self.set_status(message, kind)
+        if self.current_contest:
+            self.refresh_tasks()
+            if self.current_task:
+                self.refresh_task()
+                self.refresh_categories()
+                if self._submission_view_active():
+                    self._resume_pending_submission_poll_current()
+                    self.refresh_submissions()
+        else:
+            self.refresh_contests()
+
     @work(group="authenticate", exclusive=True)
     async def authenticate(self) -> None:
+        account = self.session.account_generation
         try:
             state = await asyncio.to_thread(load_state)
+            if account != self.session.account_generation:
+                return
             if not state:
                 self.require_login("Sign in to load live contest data.")
                 return
-            fresh = await asyncio.to_thread(ensure_fresh_state, state)
+            await self._adopt_submission_owner(get_username(state))
+            if account != self.session.account_generation:
+                return
+            fresh = await self.session.restore(state)
             if not fresh:
                 self.require_login("Saved login expired.")
                 return
-            self.session.install(fresh)
-            self._update_header()
-            self.set_status("Connected · refreshing…")
-            if self.current_contest:
-                self.refresh_tasks()
-                if self.current_task:
-                    self.refresh_task()
-                    self.refresh_categories()
-            else:
-                self.refresh_contests()
+            await self._connected(fresh, "Connected · refreshing…")
         except (CredentialsError, LoginRequired) as exc:
             self.require_login(str(exc))
         except Exception as exc:
-            self.set_status(f"Could not restore login: {exc}", "error")
-            self.require_login("Sign in to reconnect.")
+            self.require_login(f"Could not restore login: {exc}.")
 
     def require_login(self, message: str) -> None:
-        self.workers.cancel_group(self, "submission-poll")
-        self.set_status(f"{message} Cached data remains available.", "error")
         if not self._login_open:
             self._login_open = True
+            self.session.clear()
+            self._stop_submission_reads()
+            self._stop_submission_list_refresh()
+            self._submissions_stale = True
+            self._update_header()
+            self._update_submission_title()
+            self._render_view_nav()
             self.login_flow()
+        self.set_status(f"{message} Cached data remains available.", "error")
 
     @work(group="login-flow", exclusive=True)
     async def login_flow(self) -> None:
         try:
-            state = await self.push_screen_wait(LoginScreen())
-            if not state:
+            login = await self.push_screen_wait(LoginScreen())
+            if not login:
                 self.set_status("Offline · cached data remains available.")
                 return
-            self.session.install(state)
-            self._update_header()
-            self.set_status("Signed in · refreshing…", "success")
-            if self.current_contest:
-                self.refresh_tasks()
-                if self.current_task:
-                    self.refresh_task()
-                    self.refresh_categories()
-            else:
-                self.refresh_contests()
+            await self.session.save_login(login["tokens"], login["username"])
+            state = await asyncio.to_thread(load_state)
+            if not state:
+                raise LoginRequired("Login response did not contain usable credentials.")
+            await self._connected(state, "Signed in · refreshing…", "success")
+        except (CredentialsError, LoginRequired, OSError) as exc:
+            self.set_status(f"Could not sign in: {exc} Cached data remains available.", "error")
         finally:
             self._login_open = False
 
@@ -2041,16 +2176,222 @@ class NitroTUI(App[int]):
     def overview_filter_submitted(self) -> None:
         self.query_one("#view-overview", VerticalScroll).focus()
 
-    def _can_toggle_final(self) -> bool:
-        submission = self.current_submission
-        if self._entity_filter is not None or not submission or not submission.get("id"):
-            return False
-        if not self.query_one("#submission-filter", Input).value:
-            return True
-        return (
-            self._highlight_key(self.query_one("#submission-list", ListView))
-            == self._submission_key(submission)
+    @staticmethod
+    def _submission_key(submission: dict[str, Any]) -> tuple[str, str]:
+        return _submission_id(submission), submission_mode(submission)
+
+    @classmethod
+    def _submission_item(cls, submission: dict[str, Any]) -> EntityItem:
+        key = cls._submission_key(submission)
+        label = submission_label(submission).replace("\n", f" · {key[1]}\n", 1)
+        return EntityItem(submission, label, key=key, completion=key[0])
+
+    @staticmethod
+    def _submission_matches(submission: dict[str, Any], query: str) -> bool:
+        return not query or _matches(
+            _submission_id(submission) + " " + " ".join(
+                str(submission.get(key) or "")
+                for key in ("username", "author", "state", "note", "verdictMessage", "verdict")
+            ) + " " + submission_mode(submission),
+            query,
         )
+
+    def _owned_submissions(self) -> list[dict[str, Any]]:
+        return owned_submissions(self.submissions, self._known_username or None)
+
+    def _update_submission_title(self, owned: list[dict[str, Any]] | None = None) -> None:
+        title = "Your submissions"
+        if self._submissions_stale:
+            if owned is None:
+                owned = self._owned_submissions()
+            item = owned[0] if owned else self.current_submission or {}
+            owner = submission_owner(item)
+            if owner:
+                title = f"Stale cache · {owner}"
+        self.query_one("#submission-title", Static).update(title)
+
+    @classmethod
+    def _stored_submission_key(cls, value: Any) -> tuple[str, str] | None:
+        if isinstance(value, dict):
+            return cls._submission_key(value)
+        if isinstance(value, str):
+            return value, "partial"
+        return None
+
+    def _save_submission_selection(
+        self, submission: dict[str, Any] | None, *, previous: Any = None
+    ) -> None:
+        if not self.current_contest or not self.current_task:
+            return
+        contest = contest_ref(self.current_contest)
+        task = str(self.current_task["id"])
+        previous_key = self._stored_submission_key(previous)
+
+        def select(context: dict[str, Any]) -> None:
+            if selected_contest(context) != contest or selected_task(context) != task:
+                return
+            if submission is not None:
+                context["submission"] = submission
+            elif self._stored_submission_key(context.get("submission")) == previous_key:
+                context.pop("submission", None)
+
+        mutate_context(select)
+
+    def _set_submission_selection(
+        self, submission: dict[str, Any] | None, *, unlisted: bool = False, save: bool = True
+    ) -> None:
+        previous = self.current_submission
+        key = None
+        if submission is not None:
+            key = self._submission_key(submission)
+            if submission.get("id") != key[0] or submission.get("_mode") != key[1]:
+                submission = {**submission, "id": key[0], "_mode": key[1]}
+        if key != self._stored_submission_key(previous):
+            self.submission_generation += 1
+            self._stop_submission_reads()
+        self._unlisted_submission = unlisted
+        if previous != submission:
+            self.current_submission = submission
+            if save:
+                self._save_submission_selection(submission, previous=previous)
+        self.query_one("#submission-detail", Static).update(
+            submission_details(submission) if submission else "Select a submission."
+        )
+
+    def _restore_submission_cache(self, context: dict[str, Any]) -> None:
+        self.submissions = cached_owned_submissions(
+            self.task_cache_key, self._known_username or None, context=context
+        )
+        self._submissions_stale = True
+        stored = context.get("submission")
+        key = self._stored_submission_key(stored)
+        row = next((row for row in self.submissions if self._submission_key(row) == key), None)
+        if row is not None and isinstance(stored, dict):
+            stored_owner = submission_owner(stored)
+            if stored_owner:
+                row = {**stored, **row} if stored_owner == submission_owner(row) else None
+        self._set_submission_selection(row, save=False)
+        if self.current_submission != stored:
+            self._save_submission_selection(self.current_submission, previous=stored)
+        self._update_submission_title()
+
+    def _reconcile_submission(
+        self, owned: list[dict[str, Any]], query: str, *, received: bool = False
+    ) -> None:
+        current = self.current_submission
+        if current is None:
+            return
+        key = self._submission_key(current)
+        row = next((row for row in owned if self._submission_key(row) == key), None)
+        if row is not None and self._submission_matches(row, query):
+            # A pending list synopsis can lag behind feedback that has already
+            # reached a terminal state. Keep the newer feedback in that case.
+            lagging = current.get("state") and not submission_pending(current) and submission_pending(row)
+            merged = {**current, **row} if received and not lagging else {**row, **current}
+            self._set_submission_selection(merged)
+        elif not (
+            row is None
+            and self._unlisted_submission
+            and submission_owner(current) == self._known_username
+            and self._submission_matches(current, query)
+        ):
+            self._set_submission_selection(None)
+
+    async def render_submissions(self) -> None:
+        async with self._entity_render_lock:
+            await self._render_submissions()
+
+    async def _render_submissions(self, *, received: bool = False) -> None:
+        query = self.query_one("#submission-filter", Input).value
+        owned = self._owned_submissions()
+        self.visible_submissions = [
+            row for row in owned if self._submission_matches(row, query)
+        ]
+        self._owned_submission_count = len(owned)
+        preview = self._entity_filter is not None
+        if not preview or received:
+            self._reconcile_submission(owned, "" if preview else query, received=received)
+        selected = self._stored_submission_key(self.current_submission)
+        await self._render_entity_list(
+            "submission", query, (self._submission_item(row) for row in self.visible_submissions), selected
+        )
+        self._update_submission_title(owned)
+        self._render_view_nav()
+        self._resume_pending_submission_poll_current()
+
+    @work(group="submission-render", exclusive=True)
+    async def render_submissions_worker(self) -> None:
+        await self.render_submissions()
+
+    def _submission_view_active(self) -> bool:
+        return self.active_pane == "right" and self.active_view == 3
+
+    def _submission_task(self) -> _SubmissionTask | None:
+        username = self.session.username
+        if not username or not self.current_contest or not self.current_task:
+            return None
+        org, comp = contest_ref(self.current_contest)
+        return _SubmissionTask(
+            username, self.session.account_generation, self.contest_generation,
+            self.task_generation, org, comp, str(self.current_task["id"]),
+        )
+
+    def _submission_task_is_current(self, scope: _SubmissionTask) -> bool:
+        return (
+            scope.account_generation == self.session.account_generation
+            and scope.username == self.session.username
+            and self._task_is_current(
+                scope.contest_generation, scope.task_generation, scope.org, scope.comp, scope.task_id
+            )
+        )
+
+    def _selected_visible_submission(self, *, unlisted: bool = False) -> dict[str, Any] | None:
+        submission = self.current_submission
+        if not self._submission_view_active() or not submission or not _submission_id(submission):
+            return None
+        username = self.session.username
+        if not username or submission_owner(submission) != username:
+            return None
+        key = self._submission_key(submission)
+        query = self.query_one("#submission-filter", Input).value
+        if any(
+            self._submission_key(row) == key and self._submission_matches(row, query)
+            for row in self.visible_submissions
+        ):
+            return submission
+        if unlisted and self._unlisted_submission and self._submission_matches(submission, query):
+            return submission
+        return None
+
+    def _submission_request(self) -> _SubmissionSelection | None:
+        submission = self._selected_visible_submission(unlisted=True)
+        if submission is None:
+            return None
+        scope = self._submission_task()
+        if scope is not None:
+            return _SubmissionSelection(scope, self._submission_key(submission), self.submission_generation)
+        return None
+
+    def _submission_request_is_current(self, request: _SubmissionSelection) -> bool:
+        if not self._submission_task_is_current(request.task) or request.generation != self.submission_generation:
+            return False
+        submission = self._selected_visible_submission(unlisted=True)
+        return submission is not None and self._submission_key(submission) == request.key
+
+    def _final_candidate(self, *, require_highlight: bool = True) -> dict[str, Any] | None:
+        if self._entity_filter is not None:
+            return None
+        submission = self._selected_visible_submission()
+        if submission is None or not submission.get("state") or submission_pending(submission):
+            return None
+        if require_highlight and self._highlight_key(
+            self.query_one("#submission-list", ListView)
+        ) != self._submission_key(submission):
+            return None
+        return submission
+
+    def _can_toggle_final(self) -> bool:
+        return not self._submission_final_busy and self._final_candidate() is not None
 
     def _update_final_button(self) -> None:
         final = self.query_one("#submission-final", Button)
@@ -2066,124 +2407,65 @@ class NitroTUI(App[int]):
         self.action_toggle_final()
 
     def action_toggle_final(self) -> None:
-        if self.active_view == 3 and self._can_toggle_final():
-            self.final_selection_flow(not bool((self.current_submission or {}).get("isFinal")))
+        if self._can_toggle_final():
+            self.final_selection_flow()
 
-    @work(group="submission-final", exclusive=True)
-    async def final_selection_flow(self, final: bool) -> None:
-        if not self.current_submission or not self.current_contest or not self.current_task:
-            self.set_status("Select a submission first.", "error")
+    @work(group="submission-final")
+    async def final_selection_flow(self) -> None:
+        submission = self._final_candidate()
+        if self._submission_final_busy or submission is None:
             return
-        if not self.session.state:
-            self.require_login("Sign in to change final selection.")
+        request = self._submission_request()
+        if request is None:
             return
-        submission_id = str(self.current_submission.get("id") or "")
-        if not submission_id:
-            self.set_status("Selected submission has no ID.", "error")
-            return
-        org, comp = contest_ref(self.current_contest)
-        task_id = str(self.current_task.get("id"))
-        generation = self.submission_generation
-        contest_generation, task_generation = self.contest_generation, self.task_generation
+        submission_id = request.key[0]
+        final = not bool(submission.get("isFinal"))
 
-        def current() -> bool:
-            return (
-                self._task_is_current(contest_generation, task_generation, org, comp, task_id)
-                and generation == self.submission_generation
-                and str((self.current_submission or {}).get("id")) == submission_id
-            )
+        def still_selected() -> dict[str, Any] | None:
+            if self._submission_request_is_current(request):
+                return self._final_candidate(require_highlight=False)
+            return None
 
-        confirmed = await self.push_screen_wait(ConfirmScreen(
-            f"{'Set' if final else 'Unset'} submission {submission_id} as final? This changes your final selection."
-        ))
-        if not confirmed or not current():
-            return
+        self._submission_final_busy = True
+        self._render_view_nav()
         try:
-            await self.session.call(set_submission_final, submission_id, final)
-            if not current():
+            confirmed = await self.push_screen_wait(ConfirmScreen(
+                f"{'Set' if final else 'Unset'} submission {submission_id} as final? This changes your final selection."
+            ))
+            candidate = still_selected()
+            if not confirmed or candidate is None or bool(candidate.get("isFinal")) == final:
                 return
-            self.current_submission = {**self.current_submission, "isFinal": final}
-            self.submissions = [
-                {**item, "isFinal": final} if str(item.get("id")) == submission_id else item
-                for item in self.submissions
-            ]
-            update_cache("submissions", self.task_cache_key, self.submissions)
-            set_submission(self.current_submission)
-            self.query_one("#submission-detail", Static).update(
-                submission_details(self.current_submission)
-            )
-            self.set_status(
-                f"Submission {submission_id} {'set as' if final else 'unset as'} final.",
-                "success",
-            )
-            self._render_view_nav()
-            self.refresh_submissions()
+            await self.session.call(set_submission_final, submission_id, final, retry_auth_redirect=False)
+            async with self._entity_render_lock:
+                candidate = still_selected()
+                if candidate is None:
+                    return
+                self._stop_submission_reads()
+                self._stop_submission_list_refresh()
+                update_cached_submission_final(
+                    self.task_cache_key, submission_id, final, username=request.task.username
+                )
+                self.submissions = [
+                    {**row, "isFinal": final}
+                    if _submission_id(row) == submission_id and submission_owner(row) == request.task.username
+                    else row
+                    for row in self.submissions
+                ]
+                self._set_submission_selection({**candidate, "isFinal": final}, save=False)
+                await self._render_submissions()
+            if still_selected() is not None:
+                self.set_status(
+                    f"Submission {submission_id} {'set as' if final else 'unset as'} final.",
+                    "success",
+                )
+                self.refresh_submissions()
         except Exception as exc:
-            if current():
+            if still_selected() is not None:
                 self._network_error("Could not update final submission", exc)
-
-    @staticmethod
-    def _submission_mode(submission: dict[str, Any]) -> str:
-        return str(submission.get("_mode") or (
-            "complete"
-            if "completeTaskScore" in submission and "partialTaskScore" not in submission
-            else "partial"
-        ))
-
-    @classmethod
-    def _submission_key(cls, submission: dict[str, Any]) -> tuple[str, str]:
-        return str(submission.get("id") or ""), cls._submission_mode(submission)
-
-    @classmethod
-    def _submission_item(cls, submission: dict[str, Any]) -> EntityItem:
-        key = cls._submission_key(submission)
-        label = submission_label(submission).replace("\n", f" · {key[1]}\n", 1)
-        return EntityItem(submission, label, key=key, completion=key[0])
-
-    async def render_submissions(self, *, preview: bool = False) -> None:
-        async with self._entity_render_lock:
-            query = self.query_one("#submission-filter", Input).value
-            preview = preview or self._entity_filter is not None
-            username = str((self.session.state or {}).get("username") or "").casefold()
-            visible = []
-            owned_count = 0
-            for item in self.submissions:
-                if username and str(item.get("username") or item.get("author") or "").casefold() != username:
-                    continue
-                owned_count += 1
-                if not query or _matches(
-                    " ".join(
-                        str(item.get(key) or "")
-                        for key in ("id", "username", "state", "note", "verdictMessage", "author", "verdict")
-                    ) + " " + self._submission_mode(item),
-                    query,
-                ):
-                    visible.append(item)
-            self.visible_submissions = visible
-            self._owned_submission_count = owned_count
-            selected = self._submission_key(self.current_submission) if self.current_submission else None
-            item = await self._render_entity_list(
-                "submission", query, (self._submission_item(row) for row in visible), selected
-            )
-            if not preview and self._entity_filter is None:
-                if item is not None and (not query or item.entity_key == selected):
-                    if self.current_submission and item.entity_key == selected:
-                        self.current_submission = {**item.entity, **self.current_submission}
-                    else:
-                        self.submission_generation += 1
-                        self.current_submission = item.entity
-                    set_submission(self.current_submission)
-                    self.query_one("#submission-detail", Static).update(
-                        submission_details(self.current_submission)
-                    )
-                    self._resume_pending_submission_poll_current()
-                elif not self.current_submission:
-                    self.query_one("#submission-detail", Static).update("Select a submission.")
-            self._render_view_nav()
-
-    @work(group="submission-render", exclusive=True)
-    async def render_submissions_worker(self) -> None:
-        await self.render_submissions()
+        finally:
+            self._submission_final_busy = False
+            if self.is_running and self.query("#submission-final"):
+                self._render_view_nav()
 
     @on(ListView.Highlighted, "#submission-list")
     def submission_highlighted(self) -> None:
@@ -2193,134 +2475,134 @@ class NitroTUI(App[int]):
 
     @on(ListView.Selected, "#submission-list")
     def submission_selected(self, event: ListView.Selected) -> None:
-        if not isinstance(event.item, EntityItem):
+        if self.active_view == 3 and isinstance(event.item, EntityItem):
+            # Mouse selection can arrive before the list's focus event.
+            self.active_pane = "right"
+            self._open_submission(event.item)
+
+    def _open_submission(self, item: EntityItem) -> None:
+        if not self._submission_view_active():
             return
         self._close_entity_filter()
-        self.current_submission = event.item.entity
-        set_submission(event.item.entity)
-        self.query_one("#submission-detail", Static).update(
-            submission_details(event.item.entity)
+        query = self.query_one("#submission-filter", Input).value
+        row = next(
+            (
+                row for row in self.visible_submissions
+                if self._submission_key(row) == item.entity_key and self._submission_matches(row, query)
+            ),
+            None,
         )
-        self.submission_generation += 1
+        if row is None:
+            return
+        current = self.current_submission
+        if current is not None and self._submission_key(current) == item.entity_key:
+            row = {**row, **current}
+        self._set_submission_selection(row)
         self._render_view_nav()
         self.refresh_submission_details()
-        self._resume_pending_submission_poll_current()
 
-    @work(group="submissions", exclusive=True)
-    async def refresh_submissions(self) -> None:
-        if not self.current_contest or not self.current_task:
+    def refresh_submissions(self) -> None:
+        scope = self._submission_task()
+        if scope is None or not self._submission_view_active():
             return
-        username = str(
-            (self.session.state or {}).get("username") or ""
-        ).strip()
-        if not username:
-            self.set_status(
-                "Could not determine the signed-in user.",
-                "error",
-            )
+        worker = self._submission_list_worker
+        if self._submission_list_request == scope and worker is not None and not worker.is_finished:
             return
-        contest_generation = self.contest_generation
-        task_generation = self.task_generation
-        org, comp = contest_ref(self.current_contest)
-        task_id = str(self.current_task.get("id"))
+        self._stop_submission_list_refresh()
+        self._submission_list_request = scope
+        self._submission_list_worker = self._fetch_submissions(scope)
+
+    @work(group="submissions")
+    async def _fetch_submissions(self, scope: _SubmissionTask) -> None:
+        if not self._submission_task_is_current(scope) or not self._submission_view_active():
+            return
         self.set_status("Loading submissions…")
         try:
-            partial, complete = await asyncio.gather(
+            partial, complete = await asyncio.gather(*(
                 self.session.call(
                     load_submissions,
-                    org,
-                    comp,
-                    task_id,
-                    author=username,
+                    scope.org,
+                    scope.comp,
+                    scope.task_id,
+                    author=scope.username,
                     page=None,
                     page_size=DEFAULT_SUBMISSION_PAGE_SIZE,
-                    mode="partial",
-                ),
-                self.session.call(
-                    load_submissions,
-                    org,
-                    comp,
-                    task_id,
-                    author=username,
-                    page=None,
-                    page_size=DEFAULT_SUBMISSION_PAGE_SIZE,
-                    mode="complete",
-                ),
-            )
-            if not self._task_is_current(
-                contest_generation, task_generation, org, comp, task_id
-            ):
-                return
-            self.submissions = [
-                *({**item, "_mode": "partial"} for item in partial[0]),
-                *({**item, "_mode": "complete"} for item in complete[0]),
-            ]
-            update_cache("submissions", self.task_cache_key, self.submissions)
-            await self.render_submissions()
-            self.set_status(f"{len(self.submissions)} submissions", "success")
+                    mode=mode,
+                )
+                for mode in ("partial", "complete")
+            ))
+            async with self._entity_render_lock:
+                if not self._submission_task_is_current(scope) or not self._submission_view_active():
+                    return
+                self.submissions = [
+                    *({**item, "_mode": "partial"} for item in partial[0]),
+                    *({**item, "_mode": "complete"} for item in complete[0]),
+                ]
+                cache_submission_query(
+                    self.task_cache_key, self.submissions, username=scope.username, author=scope.username,
+                    page=None, page_size=DEFAULT_SUBMISSION_PAGE_SIZE, mode="both",
+                    complete=max(partial[1], complete[1]) < MAX_PAGINATION_PAGES,
+                )
+                self._submissions_stale = False
+                await self._render_submissions(received=True)
+            if self._submission_task_is_current(scope) and self._submission_view_active():
+                self.set_status(f"{self._owned_submission_count} submissions", "success")
         except Exception as exc:
-            if self._task_is_current(
-                contest_generation, task_generation, org, comp, task_id
-            ):
+            if self._submission_task_is_current(scope) and self._submission_view_active():
+                self._submissions_stale = True
+                self._update_submission_title()
                 self._network_error("Could not load submissions", exc)
 
-    @work(group="submission-detail", exclusive=True)
-    async def refresh_submission_details(self) -> None:
-        if (
-            not self.current_contest
-            or not self.current_task
-            or not self.current_submission
-        ):
+    def refresh_submission_details(self) -> None:
+        submission = self.current_submission
+        request = self._submission_request()
+        if submission is None or request is None or self._entity_filter is not None:
             return
-        contest_generation = self.contest_generation
-        task_generation = self.task_generation
-        submission_generation = self.submission_generation
-        org, comp = contest_ref(self.current_contest)
-        task_id = str(self.current_task.get("id"))
-        submission_id = str(self.current_submission.get("id"))
+        if submission_pending(submission):
+            self._resume_pending_submission_poll_current()
+            return
+        worker = self._submission_detail_worker
+        if self._submission_detail_request == request and worker is not None and not worker.is_finished:
+            return
+        self._submission_detail_request = request
+        self._submission_detail_worker = self._fetch_submission_details(request)
+
+    async def _read_submission(self, request: _SubmissionSelection) -> dict[str, Any]:
+        submission_id, mode = request.key
+        scope = request.task
+        return await self.session.call(
+            _load_submission_with_auth, submission_id,
+            org=scope.org, comp=scope.comp, task_id=scope.task_id, mode=mode,
+        )
+
+    def _accept_submission_feedback(
+        self, request: _SubmissionSelection, response: dict[str, Any]
+    ) -> bool:
+        current = self.current_submission
+        if current is None or not self._submission_request_is_current(request):
+            return False
+        submission_id, mode = request.key
+        owner = submission_owner(response)
+        if (_submission_id(response) or submission_id) != submission_id or (
+            owner and owner != request.task.username
+        ):
+            raise RuntimeError("Submission feedback did not match the selected record.")
+        submission = {
+            **current, **response, "id": submission_id, "username": request.task.username, "_mode": mode,
+        }
+        self._set_submission_selection(submission, unlisted=self._unlisted_submission)
+        self._render_view_nav()
+        return True
+
+    @work(group="submission-detail")
+    async def _fetch_submission_details(self, request: _SubmissionSelection) -> None:
+        if not self._submission_request_is_current(request):
+            return
         try:
-            submission = await self.session.call(
-                _load_submission_with_auth,
-                submission_id,
-                org=org,
-                comp=comp,
-                task_id=task_id,
-            )
-            if (
-                not self._task_is_current(
-                    contest_generation, task_generation, org, comp, task_id
-                )
-                or submission_generation != self.submission_generation
-                or not self.current_submission
-                or str(self.current_submission.get("id")) != submission_id
-            ):
-                return
-            if self.current_submission.get("_mode"):
-                submission = {**submission, "_mode": self.current_submission["_mode"]}
-            self.current_submission = submission
-            set_submission(submission)
-            self._render_view_nav()
-            self.query_one("#submission-detail", Static).update(
-                submission_details(submission)
-            )
-            self._resume_pending_submission_poll(
-                submission_id,
-                org,
-                comp,
-                task_id,
-                contest_generation,
-                task_generation,
-                submission_generation,
-            )
+            if self._accept_submission_feedback(request, await self._read_submission(request)):
+                self._resume_pending_submission_poll_current()
         except Exception as exc:
-            if (
-                self._task_is_current(
-                    contest_generation, task_generation, org, comp, task_id
-                )
-                and submission_generation == self.submission_generation
-                and self.current_submission
-                and str(self.current_submission.get("id")) == submission_id
-            ):
+            if self._submission_request_is_current(request):
                 self._network_error("Could not load submission", exc)
 
     @work(group="play-status", exclusive=True)
@@ -2445,9 +2727,12 @@ class NitroTUI(App[int]):
             return
         self._entity_filter = None
         edit.field.remove_class("-open")
-        if focus_list:
-            if edit.view.id == "submission-list":
+        if edit.view.id == "submission-list":
+            self._reconcile_submission(self._owned_submissions(), edit.field.value)
+            if focus_list:
                 self.submission_focus = "list"
+                self._resume_pending_submission_poll_current()
+        if focus_list:
             self.set_focus(edit.view)
         self._update_entity_filter_controls()
 
@@ -2502,17 +2787,9 @@ class NitroTUI(App[int]):
                 return
             self.open_task(self.visible_tasks[view.index])
         elif self.active_view == 3:
-            view = self.query_one("#submission-list", ListView)
-            if view.index is not None and view.index < len(self.visible_submissions):
-                self.current_submission = self.visible_submissions[view.index]
-                set_submission(self.current_submission)
-                self.query_one("#submission-detail", Static).update(
-                    submission_details(self.current_submission)
-                )
-                self.submission_generation += 1
-                self._render_view_nav()
-                self.refresh_submission_details()
-                self._resume_pending_submission_poll_current()
+            item = self.query_one("#submission-list", ListView).highlighted_child
+            if isinstance(item, EntityItem):
+                self._open_submission(item)
         elif self.active_view == 4:
             self.action_play_menu()
 
@@ -2627,6 +2904,7 @@ class NitroTUI(App[int]):
         else:
             self._focus_submission_detail()
     def _focus_active(self) -> None:
+        self._sync_submission_view()
         self._refresh_context_bindings()
         if self.layout_mode == "too-small":
             return
@@ -2659,8 +2937,10 @@ class NitroTUI(App[int]):
         )
 
     def on_descendant_focus(self, event: events.DescendantFocus) -> None:
+        if event.widget is not self.focused:
+            return
         edit = self._entity_filter
-        if edit is not None and event.widget is not edit.field and event.widget is self.focused:
+        if edit is not None and event.widget is not edit.field:
             self._close_entity_filter()
         ids = {
             widget.id
@@ -2682,6 +2962,21 @@ class NitroTUI(App[int]):
         if pane is not None:
             self.active_pane = pane
             self._mark_focus()
+            if self.is_running:
+                self._sync_submission_view()
+
+    def _sync_submission_view(self) -> None:
+        if self._submission_view_active():
+            self._resume_pending_submission_poll_current()
+        else:
+            self._stop_submission_reads()
+            self._stop_submission_list_refresh()
+        self._update_final_button()
+
+    async def action_quit(self) -> None:
+        self._stop_submission_reads()
+        self._stop_submission_list_refresh()
+        await super().action_quit()
 
     def action_refresh(self) -> None:
         if not self.session.state:
@@ -2692,6 +2987,7 @@ class NitroTUI(App[int]):
             self.refresh_tasks()
         elif self.active_view == 3:
             self.refresh_submissions()
+            self.refresh_submission_details()
         elif self.active_view == 4:
             self.refresh_play_status()
         elif self.current_task:
@@ -2819,165 +3115,100 @@ class NitroTUI(App[int]):
 
     @work(group="submit-flow", exclusive=True)
     async def submit_flow(self) -> None:
-        request = await self.push_screen_wait(
-            SubmitScreen(source_required=runtime().submission_proxy)
-        )
-        if not request or not self.current_contest or not self.current_task:
+        scope = self._submission_task()
+        if scope is None:
             return
-        contest_generation = self.contest_generation
-        task_generation = self.task_generation
-        org, comp = contest_ref(self.current_contest)
-        task_id = str(self.current_task.get("id"))
+        proxy = runtime().submission_proxy
+        if not proxy and self.current_task.get("hasPreJudgingScript") is True:
+            self.set_status(
+                "This task requires Contestant Cloud pre-judging. Submit from the competition "
+                "notebook, or configure the Contestant Cloud submission proxy.",
+                "error",
+            )
+            return
+        request = await self.push_screen_wait(SubmitScreen(source_required=proxy))
+        if not request or not self._submission_task_is_current(scope):
+            return
         self.set_status("Uploading submission…")
         try:
             result = await self.session.call(
                 create_submission,
-                org,
-                comp,
-                task_id,
+                scope.org,
+                scope.comp,
+                scope.task_id,
                 request.output_path,
                 request.source_path,
                 request.note,
+                retry_auth_redirect=False,
             )
-            submission_id = (
-                result.get("submissionID")
-                or result.get("submissionId")
-                or result.get("id")
-            )
+            submission_id = _submission_id(result)
             if not submission_id:
                 raise RuntimeError("Submission response did not contain an ID")
-            if not self._task_is_current(
-                contest_generation, task_generation, org, comp, task_id
-            ):
+            if not self._submission_task_is_current(scope):
                 self.set_status(
-                    f"Submission {submission_id} queued for {org}/{comp} task "
-                    f"{task_id}; selection changed, so polling was not started.",
+                    f"Submission {submission_id} queued for {scope.org}/{scope.comp} task "
+                    f"{scope.task_id}; selection changed, so polling was not started.",
                     "success",
                 )
                 return
-            self.current_submission = {
-                "id": str(submission_id),
-                "state": "pending",
-            }
-            self.submission_generation += 1
-            set_submission(self.current_submission)
+            self._close_entity_filter()
+            field = self.query_one("#submission-filter", Input)
+            with field.prevent(Input.Changed):
+                field.value = ""
+            self._set_submission_selection(
+                {"id": submission_id, "username": scope.username, "state": "pending", "_mode": "partial"},
+                unlisted=True,
+            )
             self.active_view = 3
             self.active_pane = "right"
             self._show_active_view()
-            self.query_one("#submission-detail", Static).update(
-                submission_details(self.current_submission)
-            )
+            self._apply_layout(self.size.width, self.size.height)
+            self._focus_active()
             self.set_status(f"Submission {submission_id} queued.", "success")
-            self._resume_pending_submission_poll_current()
         except Exception as exc:
-            if self._task_is_current(
-                contest_generation, task_generation, org, comp, task_id
-            ):
+            if self._submission_task_is_current(scope):
                 self._network_error("Submission failed", exc)
 
-    @work(group="submission-poll", exclusive=True)
-    async def poll_submission(
-        self,
-        submission_id: str,
-        org: str,
-        comp: str,
-        task_id: str,
-        contest_generation: int,
-        task_generation: int,
-        submission_generation: int | None = None,
-    ) -> None:
-        while self._task_is_current(
-            contest_generation, task_generation, org, comp, task_id
-        ) and self.active_view == 3 and self.session.state and (
-            submission_generation is None
-            or submission_generation == self.submission_generation
-        ) and str((self.current_submission or {}).get("id")) == submission_id:
-            try:
-                submission = await self.session.call(
-                    _load_submission_with_auth,
-                    submission_id,
-                    org=org,
-                    comp=comp,
-                    task_id=task_id,
-                )
-            except Exception as exc:
-                if self._task_is_current(
-                    contest_generation, task_generation, org, comp, task_id
-                ):
-                    self._network_error("Could not poll submission", exc)
-                return
-            if not self._task_is_current(
-                contest_generation, task_generation, org, comp, task_id
-            ) or (
-                submission_generation is not None
-                and submission_generation != self.submission_generation
-            ) or self.active_view != 3 or not self.session.state or (
-                str((self.current_submission or {}).get("id")) != submission_id
-            ):
-                return
-            self.current_submission = submission
-            set_submission(submission)
-            self.query_one("#submission-detail", Static).update(
-                submission_details(submission)
-            )
-            state = str(submission.get("state") or "").casefold()
-            if state not in PENDING_STATES:
-                self.set_status(
-                    f"Submission {submission_id} finished.",
-                    "success",
-                )
-                self.refresh_submissions()
-                return
-            self.set_status(f"Submission {submission_id}: {state or 'queued'}")
-            await asyncio.sleep(SUBMISSION_POLL_INTERVAL)
+    @work(group="submission-poll")
+    async def poll_submission(self, request: _SubmissionSelection) -> None:
+        submission_id = request.key[0]
+        try:
+            while self._submission_request_is_current(request):
+                current = self.current_submission
+                if current is None or not submission_pending(current):
+                    return
+                if not self._accept_submission_feedback(request, await self._read_submission(request)):
+                    return
+                submission = self.current_submission
+                if submission is None or not submission_pending(submission):
+                    self.set_status(f"Submission {submission_id} finished.", "success")
+                    self.refresh_submissions()
+                    return
+                self.set_status(f"Submission {submission_id}: {submission['state']}")
+                await asyncio.sleep(SUBMISSION_POLL_INTERVAL)
+        except Exception as exc:
+            if self._submission_request_is_current(request):
+                self._network_error("Could not poll submission", exc)
+
+    def _stop_submission_poll(self) -> None:
+        if self._submission_poller is not None:
+            self._submission_poller.cancel()
+            self._submission_poller = None
+        self._submission_poll_key = None
 
     def _resume_pending_submission_poll_current(self) -> None:
-        if not self.current_contest or not self.current_task or not self.current_submission:
+        submission = self.current_submission
+        request = self._submission_request()
+        if submission is None or request is None or not submission_pending(submission):
+            self._stop_submission_poll()
             return
-        org, comp = contest_ref(self.current_contest)
-        self._resume_pending_submission_poll(
-            str(self.current_submission.get("id") or ""),
-            org,
-            comp,
-            str(self.current_task.get("id")),
-            self.contest_generation,
-            self.task_generation,
-            self.submission_generation,
-        )
-
-    def _resume_pending_submission_poll(
-        self,
-        submission_id: str,
-        org: str,
-        comp: str,
-        task_id: str,
-        contest_generation: int,
-        task_generation: int,
-        submission_generation: int,
-    ) -> None:
-        if (
-            not submission_id or not self.current_submission
-            or not self.session.state or self.active_view != 3
-        ):
+        worker = self._submission_poller
+        if self._submission_poll_key == request and worker is not None and not worker.is_finished:
             return
-        state = str(self.current_submission.get("state") or "").casefold()
-        if state not in PENDING_STATES:
-            self.workers.cancel_group(self, "submission-poll")
-            return
-        key = (org, comp, task_id, submission_id, submission_generation)
-        worker = getattr(self, "_submission_poller", None)
-        if getattr(self, "_submission_poll_key", None) == key and worker and not worker.is_finished:
-            return
-        self._submission_poll_key = key
-        self._submission_poller = self.poll_submission(
-            submission_id,
-            org,
-            comp,
-            task_id,
-            contest_generation,
-            task_generation,
-            submission_generation,
-        )
+        if self._entity_filter is None:
+            self._stop_submission_poll()
+            self._submission_poll_key = request
+            self._submission_poller = self.poll_submission(request)
 
     def action_play_menu(self) -> None:
         if not self.current_contest:

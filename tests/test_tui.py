@@ -270,6 +270,43 @@ class TUIAuthSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results, ["new-access", "new-access"])
         refresh.assert_called_once()
 
+    async def test_old_request_cannot_refresh_or_retry_as_new_account(self) -> None:
+        session = tui.TUIAuthSession({**AUTH_STATE, "access_token": "old-token"})
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        seen: list[str] = []
+
+        def request(_cookies: tuple[str, str], bearer: str) -> None:
+            seen.append(bearer)
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(2):
+                raise TimeoutError("test request did not release")
+            raise tui.AuthenticationRequired("Expired")
+
+        with patch.object(tui, "refresh_saved_tokens") as refresh:
+            old_request = asyncio.create_task(session.call(request))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                session.install({**AUTH_STATE, "username": "different-user"})
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await old_request
+            refresh.assert_not_called()
+        self.assertEqual(seen, ["old-token"])
+
+    async def test_uncertain_mutation_redirect_is_not_replayed(self) -> None:
+        session = tui.TUIAuthSession(AUTH_STATE)
+        with (
+            patch.object(tui, "create_submission", side_effect=tui.AuthenticationRedirect("login")) as submit,
+            patch.object(tui, "refresh_saved_tokens") as refresh,
+        ):
+            with self.assertRaises(tui.AuthenticationRedirect):
+                await session.call(submit, retry_auth_redirect=False)
+            submit.assert_called_once()
+            refresh.assert_not_called()
+
 
 class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -763,9 +800,10 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_submission_form_polls_to_terminal_feedback(self) -> None:
         self.cache_selection()
+        pending = {"id": "new-submission", "state": "In_Queue"}
         complete = {
             "id": "new-submission",
-            "state": "finished",
+            "state": "success",
             "partialTaskScore": 90,
             "verdictMessage": "Accepted",
         }
@@ -776,7 +814,7 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 "create_submission",
                 return_value={"submissionID": "new-submission"},
             ) as create,
-            patch.object(tui, "load_submission", return_value=complete),
+            patch.object(tui, "load_submission", side_effect=[pending, complete]) as load,
             patch.object(tui, "SUBMISSION_POLL_INTERVAL", 0.01),
         ):
             app = tui.NitroTUI()
@@ -793,7 +831,10 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await pilot.click("#submit-confirm"))
                 await pilot.pause(0.3)
 
-                self.assertEqual(app.current_submission["state"], "finished")
+                self.assertEqual(app.current_submission["state"], "success")
+                self.assertEqual(app.current_submission["_mode"], "partial")
+                self.assertEqual([call.kwargs["mode"] for call in load.call_args_list], ["partial", "partial"])
+                self.assertEqual(state.selected_submission(), "new-submission")
                 self.assertEqual(
                     create.call_args.args[5:7],
                     (str(self.root / "answer.csv"), str(self.root / "solution.py")),
@@ -871,6 +912,7 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
         with (
             self.auth_patches(contests=[CONTEST], tasks=TASKS),
             patch.object(tui, "load_submissions", side_effect=load_for_user),
+            patch.object(tui, "load_submission", return_value=own),
         ):
             app = tui.NitroTUI()
             async with app.run_test(size=(110, 32)) as pilot:
@@ -880,6 +922,13 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 rows = app.query_one("#submission-list", ListView)
                 self.assertEqual(len(rows.children), 1)
                 self.assertEqual(app.visible_submissions[0]["id"], "mine")
+                app.query_one("#task-list", ListView).focus()
+                await pilot.pause()
+                self.assertEqual(app.active_pane, "tasks")
+                self.assertTrue(await pilot.click(rows.children[0]))
+                await pilot.pause()
+                self.assertEqual(state.selected_submission(), "mine")
+                self.assertEqual(app.active_pane, "right")
                 self.assertTrue(await pilot.click("#new-submission"))
                 await pilot.pause()
                 self.assertIsInstance(app.screen, tui.SubmitScreen)

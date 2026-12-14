@@ -360,7 +360,10 @@ class CompletionTests(unittest.TestCase):
                 },
                 "tasks": {"Acme/Open": [{"id": "TaskOne"}, {"id": 2}]},
                 "submissions": {
-                    "Acme/Open/TaskOne": [{"id": "ABC-123"}, {"id": "def-456"}]
+                    "Acme/Open/TaskOne": [
+                        {"id": "ABC-123", "username": "cached-owner"},
+                        {"id": "def-456", "username": "cached-owner"},
+                    ]
                 },
             },
         }
@@ -495,6 +498,13 @@ class CompletionTests(unittest.TestCase):
         self.assertIn(
             "--org", completion.candidates(["submission", "ABC-123", ""], context)
         )
+        self.assertEqual(completion.candidates(["submission", "--mode", "c"], context), ["complete"])
+        self.assertEqual(completion.candidates(["submission", "--mode", "b"], context), [])
+
+    def test_submission_completion_does_not_reuse_another_accounts_canonical_ids(self) -> None:
+        state.save_state({"username": "new-owner"})
+        context = self.context()
+        self.assertEqual(completion.candidates(["submission", "abc"], context), [])
 
     def test_used_options_and_repeatable_categories_are_filtered(self) -> None:
         context = self.context()
@@ -640,7 +650,7 @@ class CompletionTests(unittest.TestCase):
         state.set_task({"id": "forecast"})
 
         def load(*args, **kwargs):
-            item = {"id": f"submission-{kwargs['mode']}"}
+            item = {"id": f"submission-{kwargs['mode']}", "username": "ceo", "_mode": kwargs["mode"]}
             return [item], 1
 
         auth_state, fresh, auth = self.auth_patches()
@@ -658,6 +668,8 @@ class CompletionTests(unittest.TestCase):
             ["partial", "complete"],
         )
         self.assertTrue(all(call.kwargs["author"] == "ceo" for call in loader.call_args_list))
+        rows = state.cached_items("submissions", "ceoai/2026/forecast")
+        self.assertEqual([row["_mode"] for row in rows], ["partial", "complete"])
 
     def test_empty_cache_suppresses_fetch_and_failures_remain_retryable(self) -> None:
         state.save_context({"cache": {"contests": {"all": []}}})

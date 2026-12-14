@@ -1,13 +1,18 @@
 from __future__ import annotations
 import asyncio
+import base64
 import contextlib
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch, MagicMock
+from urllib.parse import parse_qs, urlsplit
 
 from nitro_ai_judge_cli import api, cli, completion, contests, state, submissions
 from nitro_ai_judge_cli import json_output
@@ -86,11 +91,11 @@ class JSONTests(unittest.TestCase):
         state.configure_state_dir(None)
         self.addCleanup(state.reset_state_paths)
 
-    def invoke(self, words):
+    def invoke(self, words, *, validate_json=True):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             result = cli.main(words)
-        if result == 0:
+        if result == 0 and validate_json:
             try: import jsonschema
             except ImportError: pass
             else:
@@ -107,7 +112,14 @@ class JSONTests(unittest.TestCase):
         manager.competitions.return_value=[]
         manager.competition.return_value={'reference':'org/contest','workspace_state':'running'}
         manager.operation_history.return_value={'operations':[], 'next_offset':None}
-        with patch.object(cli,'require_auth',return_value=({'username':'fixture'}, ('',''),'fixture')), patch.object(contests,'load_tasks',return_value=[{'id':'backend-task'}]), patch.object(submissions,'load_submissions',return_value=([{'id':'canonical-id'}],1)), patch.object(submissions,'load_submission',return_value={'id':'canonical-id','completeTaskScore':.8}), patch.object(json_output.ManagerClient,'from_state',return_value=manager):
+        item = {"id": "canonical-id", "username": "fixture"}
+        with (
+            patch.object(cli, "require_auth", return_value=({"username": "fixture"}, ("", ""), "fixture")),
+            patch.object(contests, "load_tasks", return_value=[{"id": "backend-task"}]),
+            patch.object(submissions, "load_submissions", return_value=([item], 1)),
+            patch.object(submissions, "load_submission", return_value={**item, "completeTaskScore": .8}),
+            patch.object(json_output.ManagerClient, "from_state", return_value=manager),
+        ):
             for words in [['tasks'], ['submissions'], ['submission','canonical-id'], ['use'], ['ls'], ['play','ls'], ['play','status'], ['play','ps'], ['play','operations'], ['play','manager','status']]:
                 with self.subTest(words=words):
                     code, output, error=self.invoke([*words,'--json'])
@@ -123,6 +135,162 @@ class JSONTests(unittest.TestCase):
         self.assertEqual(value['schema_version'], 1)
         self.assertEqual(value['data']['id'], 'backend')
         self.assertEqual(value['data']['number'], 1)
+
+    def test_public_commands_use_configured_judge_contract(self):
+        expired = "e30." + base64.urlsafe_b64encode(b'{"exp":1}').decode().rstrip("=") + ".fixture"
+        sid = "12345678-9abc-4def-8123-456789abcdef"
+        competition = "/api/organization/org/competition/contest"
+        task_route = f"{competition}/task/73"
+        submissions_route = f"{task_route}/submissions"
+        detail = f"/api/submission/{sid}"
+        requests = []
+        task = {"id": 73, "title": "Fixtures", "statement": "A task",
+                "hasPreJudgingScript": False, "publishTestDataDuringCompetition": True,
+                "finalSubmissionLimit": 2}
+        cloud_task = {"id": 77, "title": "Cloud only", "hasPreJudgingScript": True}
+        task_list = [task, {"id": 74, "title": "Restricted"}, {"id": 75, "title": "Missing"},
+                     {"id": 76, "title": "Invalid"}, cloud_task]
+
+        class JudgeFixture(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def respond(self):
+                parts = urlsplit(self.path)
+                query = parse_qs(parts.query)
+                authorization = self.headers.get("Authorization")
+                incoming = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                path = parts.path
+                requests.append((self.command, path, query, authorization, incoming))
+                headers = {}
+                status = 200
+                if path == "/api/auth/login":
+                    response = {"accessToken": expired, "refreshToken": "first-refresh"}
+                    headers["x-username"] = "tester"
+                elif path == "/api/auth/refreshToken":
+                    response = {"access_token": "rotated-access", "refresh_token": "rotated-refresh"}
+                elif authorization != "Bearer rotated-access":
+                    status, response = 401, {"message": "A rotated token is required"}
+                elif path == f"{competition}/tasks":
+                    response = task_list
+                elif path == task_route:
+                    response = task
+                elif path == f"{competition}/task/74":
+                    status, response = 403, {"message": "Task is not accessible"}
+                elif path == f"{competition}/task/76":
+                    response = ["not a task detail object"]
+                elif path == f"{competition}/task/77":
+                    response = cloud_task
+                elif path == submissions_route or path == detail:
+                    mode = query.get("scoring_mode", [""])[0]
+                    author = query.get("author", ["tester"])[0]
+                    item = {"id": sid if author == "tester" else "other-record",
+                            "username": author, "state": "success", "partialTaskScore": 71}
+                    if mode == "complete":
+                        item["completeTaskScore"] = 93
+                    if mode not in {"partial", "complete"}:
+                        status, response = 400, {"message": "A scoring mode is required"}
+                    elif path == submissions_route:
+                        headers["X-Pagination-PageCount"] = "1" if author == "tester" else "2"
+                        response = [item]
+                    else:
+                        response = item
+                elif path == f"{task_route}/submit":
+                    status, response = 201, {"submissionID": sid, "submissionConsumptionIndex": 9}
+                elif path in {f"{detail}/setFinal", f"{detail}/unsetFinal"}:
+                    response = {}
+                else:
+                    status, response = 404, {"message": "Unsupported fixture route"}
+                payload = json.dumps(response).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                for key, value in headers.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(payload)
+
+            do_GET = do_POST = respond
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), JudgeFixture) as server:
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
+            worker.start()
+            base = f"http://127.0.0.1:{server.server_port}/api"
+            cli_args = ["--api-url", base]
+            try:
+                public_error = AssertionError("configured API must not fall back to the public site")
+                with (
+                    patch.object(contests, "request_text", side_effect=public_error),
+                    patch.object(submissions, "request_text", side_effect=public_error),
+                    patch("sys.stdin", io.StringIO("fixture-password\n")),
+                ):
+                    def run(*words, as_json=False):
+                        code, output, error = self.invoke([*cli_args, *words], validate_json=as_json)
+                        self.assertEqual(code, 0, error or output)
+                        return json.loads(output)["data"] if as_json else output
+
+                    self.assertIn("user=tester", run("login", "--username", "alias", "--password-stdin"))
+                    run("use", "org/contest", "1")
+                    view = run("task", "--json", as_json=True)
+                    self.assertEqual((view["number"], view["id"]), (1, 73))
+                    self.assertEqual(view["statement"], "A task")
+                    for number, message in (("2", "Task is not accessible"), ("3", "HTTP 404"), ("4", None)):
+                        code, output, error = self.invoke([*cli_args, "task", "org/contest", number, "--json"])
+                        self.assertEqual((code, output), (1, ""))
+                        if message is not None:
+                            self.assertIn(message, error)
+                    answer = Path(self.root.name) / "answer.csv"
+                    answer.write_bytes(b"fixture,answer\n")
+                    printed = run("submit", "-o", str(answer))
+                    self.assertIn(f"Submission ID: {sid}", printed)
+                    self.assertIn("Submission Count: 9", printed)
+                    code, output, error = self.invoke(
+                        [*cli_args, "submit", "-o", str(answer), "org/contest", "5"], validate_json=False
+                    )
+                    self.assertEqual(code, 1)
+                    self.assertIn("cloud", (output + error).casefold())
+                    rows = run("submissions", "--mode", "both", "--page-size", "1", "--json", as_json=True)
+                    self.assertEqual({(item["id"], item["mode"]) for item in rows}, {(sid, "partial"), (sid, "complete")})
+                    other = run("submissions", "--author", "other", "--page", "2", "--page-size", "1",
+                                "--mode", "complete", "--json", as_json=True)
+                    self.assertEqual([item["id"] for item in other], ["other-record"])
+                    cached = run("ls", "--offline", "--json", as_json=True)
+                    self.assertEqual({(item["id"], item["mode"]) for item in cached}, {(sid, "partial"), (sid, "complete")})
+                    result = run("submission", sid, "--mode", "partial", "--json", as_json=True)
+                    self.assertEqual(result["mode"], "partial")
+                    result = run("submission", sid, "--mode", "complete", "--wait", "--json", as_json=True)
+                    self.assertEqual(result["mode"], "complete")
+                    self.assertEqual((result["partialTaskScore"], result["completeTaskScore"]), (71, 93))
+                    self.assertEqual(result["state"], "success")
+                    run("set-final", sid)
+                    run("unset-final", sid)
+            finally:
+                server.shutdown()
+                worker.join(timeout=3)
+
+        auth = [entry for entry in requests if entry[1].startswith("/api/auth/")]
+        self.assertEqual([entry[1] for entry in auth], ["/api/auth/login", "/api/auth/refreshToken"])
+        encoded = base64.b64encode(hashlib.sha256(b"fixture-password").digest()).decode()
+        self.assertEqual(parse_qs(auth[0][-1].decode()), {"username": ["alias"], "password": [encoded]})
+        self.assertEqual(parse_qs(auth[1][-1].decode()), {"refreshToken": ["first-refresh"]})
+        list_requests = [entry[2] for entry in requests if entry[1] == submissions_route]
+        self.assertCountEqual(
+            list_requests,
+            [
+                {"author": ["tester"], "page": ["1"], "page_size": ["1"], "scoring_mode": ["partial"]},
+                {"author": ["tester"], "page": ["1"], "page_size": ["1"], "scoring_mode": ["complete"]},
+                {"author": ["other"], "page": ["2"], "page_size": ["1"], "scoring_mode": ["complete"]},
+            ],
+        )
+        self.assertEqual([entry[2] for entry in requests if entry[1] == detail],
+                         [{"scoring_mode": ["partial"]}, {"scoring_mode": ["complete"]}])
+        self.assertEqual([entry[1] for entry in requests if entry[1] in {f"{detail}/setFinal", f"{detail}/unsetFinal"}],
+                         [f"{detail}/setFinal", f"{detail}/unsetFinal"])
+        self.assertNotIn(f"{competition}/task/77/submit", [entry[1] for entry in requests])
+        upload, = [entry[-1] for entry in requests if entry[1] == f"{task_route}/submit"]
+        self.assertIn(b'name="output"; filename="answer.csv"', upload)
+        self.assertIn(b"fixture,answer\n", upload)
+        self.assertNotIn(b'name="sourceCode"', upload)
 
     def test_auth_errors_and_progress_cannot_pollute_json(self):
         with patch.object(cli, 'require_auth', side_effect=lambda: print('login needed')):
@@ -146,6 +314,25 @@ class JSONTests(unittest.TestCase):
         code, output, error = self.invoke(['use','org/contest','--json'])
         self.assertEqual(code, 1)
         self.assertEqual(output, '')
+
+    def test_readonly_context_hides_other_accounts_submission(self):
+        item = {"id": "owned-submission", "username": "tester", "_mode": "complete"}
+        state.set_contest({"organizationSlug": "org", "competitionSlug": "contest"})
+        state.set_task({"id": "73"})
+        state.update_cache("submissions", "org/contest/73", [item])
+        state.set_submission(item)
+        with patch.object(cli, "require_auth", side_effect=AssertionError("use must be local")):
+            state.save_state({"username": "tester", "access_token": "fixture"})
+            code, output, error = self.invoke(["use", "--json"])
+            self.assertEqual(code, 0, error)
+            self.assertEqual(json.loads(output)["data"]["submission"]["id"], item["id"])
+            state.save_state({"username": "another", "access_token": "fixture"})
+            code, output, error = self.invoke(["use", "--json"])
+            self.assertEqual(code, 0, error)
+            self.assertIsNone(json.loads(output)["data"]["submission"])
+            code, output, error = self.invoke(["use"], validate_json=False)
+            self.assertEqual(code, 0, error)
+            self.assertIn("Submission: (none)", output)
 
     def test_discovered_categories_complete_and_external_links_rejected(self):
         context = {'contest': {'organizationSlug':'org','competitionSlug':'contest'}, 'task':{'id':'id'},

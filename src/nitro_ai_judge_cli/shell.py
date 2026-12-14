@@ -14,9 +14,11 @@ except ImportError:  # Windows has no standard-library readline module.
 from .completion import COMMANDS, candidates
 from .contests import find_task
 from .state import (
+    CredentialsError,
     atomic_write,
     cached_items,
     load_context,
+    load_state,
     mutate_context,
     prepare_history,
     selected_contest,
@@ -27,6 +29,7 @@ from .state import (
     set_submission,
     set_task,
 )
+from .submissions import cached_owned_submissions, get_username, submission_mode
 
 
 Dispatch = Callable[[list[str]], int]
@@ -188,6 +191,41 @@ def _contest_candidates(context: dict[str, Any]) -> list[dict[str, Any]]:
     return result
 
 
+def _submission_candidates(
+    context: dict[str, Any], contest: tuple[str, str], task: str
+) -> list[dict[str, Any]]:
+    try:
+        credentials = load_state()
+    except CredentialsError:
+        return []
+    username = get_username(credentials)
+    if credentials and not username:
+        return []
+    return cached_owned_submissions(
+        f"{contest[0]}/{contest[1]}/{task}", username or None, context=context
+    ) or []
+
+
+def _match_submission(
+    rows: list[dict[str, Any]], token: str, selection: Any, *, short: bool = False
+) -> dict[str, Any] | None:
+    first = None
+    for row in rows:
+        submission_id = str(row.get("id") or "")
+        key = submission_id.rsplit("-", 1)[-1] if short else submission_id
+        if key.casefold() != token:
+            continue
+        if first is None:
+            first = row
+        if (
+            isinstance(selection, dict)
+            and str(selection.get("id")) == submission_id
+            and submission_mode(selection) == submission_mode(row)
+        ):
+            return row
+    return first
+
+
 def _numeric_select(token: str) -> bool:
     if not token.isdigit():
         return False
@@ -210,15 +248,8 @@ def _numeric_select(token: str) -> bool:
             return True
         return False
 
-    items = cached_items("submissions", f"{contest[0]}/{contest[1]}/{task}")
-    exact = next(
-        (
-            item
-            for item in items
-            if str(item.get("id", "")).split("-")[-1] == token
-        ),
-        None,
-    )
+    items = _submission_candidates(context, contest, task)
+    exact = _match_submission(items, token, context.get("submission"), short=True)
     if exact is not None:
         set_submission(exact)
         return True
@@ -247,20 +278,11 @@ def _entity_select(token: str) -> bool:
         items = cached_items("tasks", f"{contest[0]}/{contest[1]}")
         match = find_task(items, token)
     else:
-        items = cached_items("submissions", f"{contest[0]}/{contest[1]}/{task}")
-        match = next(
-            (item for item in items if str(item.get("id", "")).casefold() == lowered),
-            None,
+        items = _submission_candidates(context, contest, task)
+        selection = context.get("submission")
+        match = _match_submission(items, lowered, selection) or _match_submission(
+            items, lowered, selection, short=True
         )
-        if match is None:
-            match = next(
-                (
-                    item
-                    for item in items
-                    if str(item.get("id", "")).split("-")[-1].casefold() == lowered
-                ),
-                None,
-            )
     if match is None:
         return False
     if task is None:
