@@ -80,7 +80,13 @@ class FakeManager:
     def wait_operation(
         self, operation_id: str, *, timeout: float = 600, **_options: object
     ) -> dict:
-        return {"status": "complete", "result": dict(PLAY_STATUS)}
+        return {
+            "id": operation_id,
+            "status": "complete",
+            "stage": "complete",
+            "message": "Operation complete",
+            "result": dict(PLAY_STATUS),
+        }
 
     def open_info(self, org: str, competition: str) -> dict:
         return {

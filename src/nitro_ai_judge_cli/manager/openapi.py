@@ -245,7 +245,21 @@ def contract() -> dict:
             ("event", "data"),
             closed=True,
         ),
-        "LogLine": model({"line": string}, ("line",)),
+        "LogLine": model(
+            {
+                "line": {**string, "maxLength": 8192},
+                "tail_count": {
+                    **integer,
+                    "minimum": 0,
+                    "maximum": 200,
+                    "description": (
+                        "Optional on the first record only. Number of initial snapshot lines, "
+                        "including the first record if positive. Zero means the first record is live."
+                    ),
+                },
+            },
+            ("line",),
+        ),
     }
     paths = {}
     path_parameters = {"org": slug, "competition": slug, "action": action}

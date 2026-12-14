@@ -1309,26 +1309,35 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("should-not-leak", text)
         self.assertIn("[redacted]", text)
 
-    async def test_rolling_log_follow_emits_only_new_lines(self) -> None:
-        class RollingBackend(FakeBackend):
-            def __init__(self) -> None:
-                super().__init__()
-                self.tails = iter(("A\nB\nC", "B\nC\nD"))
-
-            async def logs(self, org: str, competition: str, tail: int) -> str:
-                try:
-                    return next(self.tails)
-                except StopIteration:
-                    raise asyncio.CancelledError
-
-        self.app["backend"] = RollingBackend()
-        with patch("nitro_ai_judge_cli.manager.app.asyncio.sleep", return_value=None):
+    async def _follow_log_tails(self, *tails: str) -> list[dict]:
+        with (
+            patch.object(self.app["backend"], "logs", side_effect=[*tails, asyncio.CancelledError]),
+            patch("nitro_ai_judge_cli.manager.app.asyncio.sleep", return_value=None),
+        ):
             response = await self.client.get(
                 "/nitro/api/v1/competitions/org/contest/logs/follow",
                 headers=self.auth,
             )
-            events = [json.loads(line)["line"] for line in (await response.text()).splitlines()]
-        self.assertEqual(events, ["A", "B", "C", "D"])
+            return [json.loads(line) for line in (await response.text()).splitlines()]
+
+    async def test_rolling_log_follow_marks_snapshot_and_preserves_live_repeats(self) -> None:
+        events = await self._follow_log_tails("A\nB\nC", "B\nC\nD\nD", "C\nD\nD\nD")
+        self.assertEqual(events, [
+            {"line": "A", "tail_count": 3},
+            *({"line": line} for line in ("B", "C", "D", "D", "D")),
+        ])
+
+    async def test_log_follow_marks_first_live_line_when_initial_tail_is_empty(self) -> None:
+        events = await self._follow_log_tails("", "", "ready\nready")
+        self.assertEqual(events, [{"line": "ready", "tail_count": 0}, {"line": "ready"}])
+
+    async def test_log_follow_bounds_and_redacts_snapshot(self) -> None:
+        lines = [f"line {index}" for index in range(201)]
+        lines.append("token=should-not-leak " + "x" * 8192)
+        events = await self._follow_log_tails("\n".join(lines))
+        self.assertEqual(events[0], {"line": "line 2", "tail_count": 200})
+        self.assertEqual(len(events), 200)
+        self.assertEqual(events[-1], {"line": ("token=[redacted] " + "x" * 8192)[:8192]})
 
     async def test_logged_out_dashboard_prompts_and_accepts_nitro_login(self) -> None:
         received = {}

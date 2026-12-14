@@ -2536,7 +2536,14 @@
         "type": "object",
         "properties": {
           "line": {
-            "type": "string"
+            "type": "string",
+            "maxLength": 8192
+          },
+          "tail_count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 200,
+            "description": "Optional on the first record only. Number of initial snapshot lines, including the first record if positive. Zero means the first record is live."
           }
         },
         "required": [

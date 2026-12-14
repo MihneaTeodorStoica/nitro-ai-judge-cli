@@ -904,15 +904,24 @@ async def logs_follow(request: web.Request) -> web.StreamResponse:
         status=200, headers={"Content-Type": "application/x-ndjson", "Cache-Control": "no-store"}
     )
     await response.prepare(request)
-    previous: list[str] = []
+    previous: list[str] | None = None
+    tail_count: int | None = None
     try:
-        while True:
-            current = redact(await request.app["backend"].logs(org, competition, 200)).splitlines()
-            overlap = min(len(previous), len(current))
-            while overlap and previous[-overlap:] != current[:overlap]:
-                overlap -= 1
+        while (transport := request.transport) is not None and not transport.is_closing():
+            current = redact(await request.app["backend"].logs(org, competition, 200)).splitlines()[-200:]
+            overlap = 0
+            if previous is None:
+                tail_count = len(current)
+            else:
+                overlap = min(len(previous), len(current))
+                while overlap and previous[-overlap:] != current[:overlap]:
+                    overlap -= 1
             for line in current[overlap:]:
-                await response.write((json.dumps({"line": line}) + "\n").encode())
+                event: dict[str, str | int] = {"line": line[:8192]}
+                if tail_count is not None:
+                    event["tail_count"] = tail_count
+                    tail_count = None
+                await response.write((json.dumps(event) + "\n").encode())
             previous = current
             await asyncio.sleep(1)
     except (ConnectionResetError, asyncio.CancelledError):

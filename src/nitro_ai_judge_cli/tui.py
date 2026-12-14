@@ -4,21 +4,30 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from contextlib import aclosing
+from itertools import islice
+import math
 import re
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import os
 import threading
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, TypeVar
 import webbrowser
 
+from markdown_it import MarkdownIt
 from rich.text import Text
 from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalGroup, VerticalScroll
+from textual.content import Content, Span
+from textual.message import Message
+from textual.geometry import Region
 from textual.screen import ModalScreen
 from textual.theme import Theme
+from textual.timer import Timer
+from textual.widget import Widget
 from textual.worker import Worker
 from textual.widgets import (
     Button,
@@ -28,6 +37,7 @@ from textual.widgets import (
     Label,
     ListItem,
     ListView,
+    Log,
     Markdown,
     OptionList,
     SelectionList,
@@ -56,8 +66,14 @@ from .contests import (
     load_tasks,
     task_file_label,
 )
-from .play_manager_client import ManagerClient
+from .play_manager_client import (
+    ACTIVE_OPERATION_STATUSES,
+    OPERATION_STATUSES,
+    ManagerClient,
+    ManagerConnectionError,
+)
 from .play import _migrate_manager_if_needed
+from .manager.backend import redact
 from .state import (
     CredentialsError,
     cached_items,
@@ -94,6 +110,8 @@ from .ui import format_datetime_ms
 from .tui_paths import PathFormScroll, PathInput, expand_path
 
 
+_PLAY_TERMINAL_STATUSES = frozenset(OPERATION_STATUSES) - frozenset(ACTIVE_OPERATION_STATUSES)
+_PLAY_BEARER = re.compile(r"(?i)\bbearer[ \t]+[^\s,;]+")
 SUBMISSION_POLL_INTERVAL = 3.0
 TUI_CONTEST_PAGE_SIZE = 100
 ACCENT = "#E57C5D"
@@ -325,6 +343,122 @@ async def _wait_for_play_operation(
         stop_event.set()
 
 
+def _play_text(value: Any, *, limit: int = 512) -> str:
+    return redact(_PLAY_BEARER.sub("Bearer [redacted]", str(value)))[:limit] if value else ""
+
+
+def _play_timestamp(value: Any) -> float | None:
+    return value if isinstance(value, (int, float)) and math.isfinite(value) else None
+
+
+def _play_record(
+    snapshot: Any, reference: tuple[str, str], operation_id: str | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(snapshot, dict):
+        return None
+    record_id = snapshot.get("id")
+    if (
+        not isinstance(record_id, str)
+        or not record_id
+        or (operation_id is not None and record_id != operation_id)
+        or ("competition" in snapshot and snapshot["competition"] != "/".join(reference))
+        or snapshot.get("status") not in OPERATION_STATUSES
+    ):
+        return None
+    return snapshot
+
+
+@dataclass(slots=True)
+class _PlayOperation:
+    id: str
+    action: str
+    created_at: float
+    generation: int = 0
+    status: str = "queued"
+    stage: str = "queued"
+    message: str = "Operation queued"
+    sequence: int = -1
+    latest_event: str = ""
+    updated_at: float | None = None
+    finished_at: float | None = None
+    failure: str = ""
+    waiting: bool = False
+    cancelling: bool = False
+
+    @property
+    def active(self) -> bool:
+        return self.status in ACTIVE_OPERATION_STATUSES
+
+    def update_event(self, event: dict[str, Any], *, progress: bool = False) -> bool:
+        sequence = event.get("sequence")
+        timestamp = _play_timestamp(event.get("created_at"))
+        if (
+            not isinstance(sequence, int)
+            or sequence <= self.sequence
+            or (timestamp is not None and self.updated_at is not None and timestamp < self.updated_at)
+        ):
+            return False
+        stage = _play_text(event.get("stage"), limit=128)
+        message = _play_text(event.get("message"))
+        self.sequence = sequence
+        self.latest_event = f"#{sequence} · {stage or '—'} · {message or '—'}"
+        if timestamp is not None:
+            self.updated_at = timestamp
+        if progress:
+            if stage and stage != "queued":
+                self.status = "running"
+            self.stage = stage or self.stage
+            self.message = message or self.message
+        return True
+
+    def apply_snapshot(self, snapshot: dict[str, Any]) -> None:
+        status = snapshot["status"]
+        updated_at = _play_timestamp(snapshot.get("updated_at"))
+        terminal = status in _PLAY_TERMINAL_STATUSES
+        if self.status in _PLAY_TERMINAL_STATUSES or (
+            not terminal and (
+                (status == "queued" and self.status == "running")
+                or (updated_at is not None and self.updated_at is not None and updated_at < self.updated_at)
+            )
+        ):
+            return
+        created_at = _play_timestamp(snapshot.get("created_at"))
+        if created_at is not None:
+            self.created_at = created_at
+        if updated_at is not None and (self.updated_at is None or updated_at > self.updated_at):
+            self.updated_at = updated_at
+            self.latest_event = ""
+        self.status = status
+        self.stage = _play_text(snapshot.get("stage"), limit=128) or (status if terminal else self.stage)
+        self.message = _play_text(snapshot.get("message")) or ("" if terminal else self.message)
+        events = snapshot.get("events")
+        if isinstance(events, list) and events and isinstance(events[-1], dict):
+            self.update_event(events[-1])
+        self.finished_at = (updated_at if updated_at is not None else time.time()) if terminal else None
+        self.failure = ""
+        error = snapshot.get("error")
+        if status in {"failed", "interrupted"} and isinstance(error, dict):
+            error_type = _play_text(error.get("type"), limit=128)
+            message = _play_text(error.get("message"))
+            detail = ": ".join(filter(None, (error_type, message)))
+            logs = error.get("logs")
+            self.failure = "\n".join(filter(None, (
+                detail,
+                *(_play_text(line) for line in (logs[-8:] if isinstance(logs, list) else ())),
+            )))
+
+    def label(self) -> str:
+        end = self.finished_at if self.finished_at is not None else time.time()
+        elapsed = int(max(0, end - self.created_at))
+        latest = self.latest_event or f"{self.stage} · {self.message or '—'}"
+        text = (
+            f"Operation {self.id} · {self.action} · {self.status}\n"
+            f"Stage: {self.stage} · Elapsed: {elapsed}s\n"
+            f"{self.message or '—'}\nLatest event: {latest}"
+        )
+        return f"{text}\n{self.failure}" if self.failure else text
+
+
 class LoginRequired(RuntimeError):
     """The TUI must ask the user to authenticate."""
 
@@ -496,14 +630,83 @@ class _SubmissionSelection:
     generation: int
 
 
-class LoginScreen(ModalScreen[dict[str, Any] | None]):
+def _action_bindings(
+    bindings: Iterable[Binding], actions: Iterable[str], *, aliases: bool = False
+) -> list[Binding]:
+    groups: dict[str, list[Binding]] = {}
+    for binding in bindings:
+        groups.setdefault(binding.action, []).append(binding)
+    selected = []
+    for action in actions:
+        group = groups.get(action)
+        if group:
+            selected.extend(group if aliases else group[:1])
+    return selected
+
+
+def _binding_cues(app: App, bindings: Iterable[Binding], *, separator: str = " · ") -> str:
+    return separator.join(
+        f"{app.get_key_display(binding)} {binding.description}" for binding in bindings
+    )
+
+
+_ModalResult = TypeVar("_ModalResult")
+
+
+class _ShortcutModal(ModalScreen[_ModalResult]):
+    HINT_ACTIONS: tuple[str, ...] = ()
+
+    def context_actions(self) -> tuple[str, ...]:
+        return self.HINT_ACTIONS
+
+    @staticmethod
+    def shortcut_hint() -> Static:
+        return Static("", id="dialog-hint", classes="dialog-hint", markup=False)
+
+    @on(events.Mount)
+    def _watch_shortcuts(self) -> None:
+        self.bindings_updated_signal.subscribe(self, self._update_shortcut_hint)
+        self.call_after_refresh(self._update_shortcut_hint, self)
+
+    def _update_shortcut_hint(self, _screen: ModalScreen) -> None:
+        bindings = _action_bindings(
+            (binding for _, binding, enabled, _ in self.active_bindings.values() if enabled),
+            self.context_actions(),
+            aliases=True,
+        )
+        self.query_one("#dialog-hint", Static).update(_binding_cues(self.app, bindings[:5]))
+
+
+class _FormScreen(_ShortcutModal[_ModalResult]):
     BINDINGS = [
         Binding("escape", "cancel", "Cancel"),
-        Binding("tab", "focus_next", "Next", show=False, priority=True),
-        Binding(
-            "shift+tab", "focus_previous", "Previous", show=False, priority=True
-        ),
+        Binding("tab", "focus_next", "Next field", show=False, priority=True),
+        Binding("shift+tab", "focus_previous", "Previous field", show=False, priority=True),
+        Binding("enter", "advance", "Continue", show=False, priority=True),
     ]
+    HINT_ACTIONS = ("advance", "press", "focus_next", "focus_previous", "cancel")
+
+    def context_actions(self) -> tuple[str, ...]:
+        focused = self.focused
+        if isinstance(focused, PathInput):
+            if focused.check_action("hide_paths", ()):
+                return "accept_path", "move_match(1)", "move_match(-1)", "hide_paths", "focus_next"
+            return "request_paths", *self.HINT_ACTIONS
+        return self.HINT_ACTIONS
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "advance":
+            return isinstance(self.focused, Input)
+        return super().check_action(action, parameters)
+
+    def action_focus_next(self) -> None:
+        self.focus_next()
+
+    def action_focus_previous(self) -> None:
+        self.focus_previous()
+
+
+class LoginScreen(_FormScreen[dict[str, Any] | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="login-dialog"):
@@ -515,23 +718,13 @@ class LoginScreen(ModalScreen[dict[str, Any] | None]):
                 id="login-password",
             )
             yield Static("", id="login-error", classes="form-error", markup=False)
-            yield Static(
-                "Tab next · Enter sign in · Esc cancel",
-                classes="dialog-hint",
-            )
+            yield self.shortcut_hint()
 
     def on_mount(self) -> None:
         self.query_one("#login-username", Input).focus()
 
-    def action_focus_next(self) -> None:
-        self.focus_next()
-
-    def action_focus_previous(self) -> None:
-        self.focus_previous()
-
-    @on(Input.Submitted)
-    def input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id == "login-username":
+    def action_advance(self) -> None:
+        if self.focused is self.query_one("#login-username", Input):
             self.query_one("#login-password", Input).focus()
         else:
             self.login()
@@ -567,12 +760,13 @@ class LoginScreen(ModalScreen[dict[str, Any] | None]):
         self.dismiss(None)
 
 
-class ConfirmScreen(ModalScreen[bool]):
+class ConfirmScreen(_ShortcutModal[bool]):
     BINDINGS = [
         Binding("escape", "cancel", "Cancel"),
         Binding("n", "cancel", "No"),
         Binding("y", "confirm", "Yes"),
     ]
+    HINT_ACTIONS = ("confirm", "cancel", "select")
 
     def __init__(self, message: str) -> None:
         super().__init__()
@@ -583,7 +777,7 @@ class ConfirmScreen(ModalScreen[bool]):
             yield Label("Please confirm", classes="dialog-title")
             yield Static(self.message, id="confirm-message", markup=False)
             yield OptionList("No — keep everything", "Yes — continue", id="confirm-list")
-            yield Static("y yes · n/Esc no · Enter choose", classes="dialog-hint")
+            yield self.shortcut_hint()
 
     def on_mount(self) -> None:
         choices = self.query_one("#confirm-list", OptionList)
@@ -608,14 +802,8 @@ class DownloadRequest:
     output_path: str | None
 
 
-class DownloadScreen(ModalScreen[DownloadRequest | None]):
-    BINDINGS = [
-        Binding("escape", "cancel", "Cancel"),
-        Binding("tab", "focus_next", "Next", show=False, priority=True),
-        Binding(
-            "shift+tab", "focus_previous", "Previous", show=False, priority=True
-        ),
-    ]
+class DownloadScreen(_FormScreen[DownloadRequest | None]):
+    HINT_ACTIONS = ("select", *_FormScreen.HINT_ACTIONS)
 
     def __init__(self, categories: list[str]) -> None:
         super().__init__()
@@ -637,24 +825,13 @@ class DownloadScreen(ModalScreen[DownloadRequest | None]):
             yield Label("Single-file path (optional; one category only)")
             yield PathInput(placeholder="/path/to/file", id="download-output").with_suggestions()
             yield Static("", id="download-error", classes="form-error", markup=False)
-            yield Static(
-                "Space toggle · Tab next · Enter on last field download · Esc cancel\n"
-                "Paths: Ctrl+Space list · Up/Down choose · Right/click accept · Esc hide",
-                classes="dialog-hint",
-            )
+            yield self.shortcut_hint()
 
     def on_mount(self) -> None:
         self.query_one("#download-categories", SelectionList).focus()
 
-    def action_focus_next(self) -> None:
-        self.focus_next()
-
-    def action_focus_previous(self) -> None:
-        self.focus_previous()
-
-    @on(Input.Submitted)
-    def input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id == "download-directory":
+    def action_advance(self) -> None:
+        if self.focused is self.query_one("#download-directory", Input):
             self.query_one("#download-output", Input).focus()
         else:
             self.submit()
@@ -676,6 +853,8 @@ class DownloadScreen(ModalScreen[DownloadRequest | None]):
             error.update("[!] Enter an output directory.")
         else:
             self.dismiss(DownloadRequest(categories, directory, output))
+            return
+        self.call_after_refresh(error.scroll_visible, animate=False)
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -688,7 +867,7 @@ class SubmitRequest:
     note: str
 
 
-class SubmitScreen(ModalScreen[SubmitRequest | None]):
+class SubmitScreen(_FormScreen[SubmitRequest | None]):
     def __init__(
         self, *, source_required: bool = False, draft: SubmitRequest | None = None,
         notice: str = "", invalid_field: str = "output",
@@ -698,14 +877,6 @@ class SubmitScreen(ModalScreen[SubmitRequest | None]):
         self.draft = draft
         self.notice = notice
         self.invalid_field = invalid_field
-
-    BINDINGS = [
-        Binding("escape", "cancel", "Cancel"),
-        Binding("tab", "focus_next", "Next", show=False, priority=True),
-        Binding(
-            "shift+tab", "focus_previous", "Previous", show=False, priority=True
-        ),
-    ]
 
     def compose(self) -> ComposeResult:
         draft = self.draft
@@ -730,28 +901,17 @@ class SubmitScreen(ModalScreen[SubmitRequest | None]):
             with Horizontal(classes="dialog-actions"):
                 yield Button("Cancel", id="submit-cancel")
                 yield Button("Submit", id="submit-confirm", variant="success")
-            yield Static(
-                "Tab next · Enter submit · Esc cancel\n"
-                "Paths: Ctrl+Space list · Up/Down choose · Right/click accept · Esc hide",
-                classes="dialog-hint",
-            )
+            yield self.shortcut_hint()
 
     def on_mount(self) -> None:
         self.query_one(f"#submit-{self.invalid_field}", Input).focus()
         if self.notice:
             self.call_after_refresh(self.query_one("#submit-error").scroll_visible, animate=False)
 
-    def action_focus_next(self) -> None:
-        self.focus_next()
-
-    def action_focus_previous(self) -> None:
-        self.focus_previous()
-
-    @on(Input.Submitted)
-    def input_submitted(self, event: Input.Submitted) -> None:
-        if event.input.id == "submit-output":
+    def action_advance(self) -> None:
+        if self.focused is self.query_one("#submit-output", Input):
             self.query_one("#submit-source", Input).focus()
-        elif event.input.id == "submit-source":
+        elif self.focused is self.query_one("#submit-source", Input):
             self.query_one("#submit-note", Input).focus()
         else:
             self.submit()
@@ -784,8 +944,9 @@ class SubmitScreen(ModalScreen[SubmitRequest | None]):
         self.dismiss(None)
 
 
-class TextReportScreen(ModalScreen[None]):
+class TextReportScreen(_ShortcutModal[None]):
     BINDINGS = [Binding("escape", "close", "Close")]
+    HINT_ACTIONS = ("close", "scroll_down", "scroll_up")
 
     def __init__(self, title: str, message: str, output: str) -> None:
         super().__init__()
@@ -800,7 +961,7 @@ class TextReportScreen(ModalScreen[None]):
                 yield Static(self.message, markup=False)
             if self.output:
                 yield Static(self.output, id="report-content", markup=False)
-            yield Static("Esc close", classes="dialog-hint")
+            yield self.shortcut_hint()
 
     def on_mount(self) -> None:
         self.query_one("#report-dialog", VerticalScroll).focus()
@@ -809,8 +970,9 @@ class TextReportScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
-class PlayMenu(ModalScreen[str | None]):
+class PlayMenu(_ShortcutModal[str | None]):
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    HINT_ACTIONS = ("cursor_up", "cursor_down", "select", "cancel")
 
     def __init__(
         self, workspace_state: str = "missing", image_state: str = "missing"
@@ -859,7 +1021,7 @@ class PlayMenu(ModalScreen[str | None]):
         with Vertical(id="play-dialog"):
             yield Label("Play actions", classes="dialog-title")
             yield OptionList(*(label for _, label in self.actions), id="play-list")
-            yield Static("j/k or arrows move · Enter run · Esc cancel", classes="dialog-hint")
+            yield self.shortcut_hint()
 
     def on_mount(self) -> None:
         options = self.query_one("#play-list", OptionList)
@@ -874,43 +1036,82 @@ class PlayMenu(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class HelpScreen(ModalScreen[None]):
-    def __init__(self, context: str = "") -> None:
+class HelpScreen(_ShortcutModal[None]):
+    BINDINGS = [Binding("escape,question_mark", "close", "Close")]
+    HINT_ACTIONS = ("close", "scroll_down", "scroll_up")
+
+    def __init__(
+        self, context: str, shortcuts: list[Binding], navigation: list[Binding]
+    ) -> None:
         super().__init__()
         self.context = context
-
-    BINDINGS = [
-        Binding("escape", "close", "Close"),
-        Binding("question_mark", "close", "Close"),
-    ]
-    HELP = """\
-Navigate
-  j/k or ↑/↓       move
-  Enter             open
-  h/l or ←/→        move across panes or task views
-  Esc               back
-  Tab/Shift+Tab     cycle panes or form fields
-
-Global
-  / filter   r refresh   ? help   q/Ctrl+D quit
-  1 overview   2 data   3 submissions   4 play
-  d download   s submit   p play actions
-
-Forms
-  Space toggles choices. Tab moves. Enter confirms the final field.
-  Right at the end of a path accepts a filesystem suggestion.
-  Destructive Play actions require confirmation; workspace deletion requires its full reference.
-"""
+        self.shortcuts = shortcuts
+        self.navigation = navigation
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="help-dialog"):
             yield Label("Nitro AI Judge keys", classes="dialog-title")
-            yield Static(self.context, markup=False)
-            yield Static(self.HELP)
-            yield Static("? or Esc close", classes="dialog-hint")
+            yield Label(self.context, markup=False)
+            yield Static(
+                _binding_cues(self.app, self.shortcuts, separator="\n"),
+                id="help-context", markup=False,
+            )
+            if self.navigation:
+                yield Label("\nNavigate")
+                yield Static(
+                    _binding_cues(self.app, self.navigation, separator="\n"), markup=False
+                )
+            yield self.shortcut_hint()
+
+    def on_mount(self) -> None:
+        self.query_one("#help-dialog", VerticalScroll).focus()
 
     def action_close(self) -> None:
         self.dismiss(None)
+
+
+def _visible_statement(markdown: str) -> str:
+    """Extract the text displayed by Textual's default GFM Markdown renderer."""
+    blocks = []
+    for token in MarkdownIt("gfm-like").parse(markdown):
+        if token.type in {"fence", "code_block"}:
+            blocks.append(token.content.rstrip())
+        elif token.type == "inline":
+            parts = []
+            for child in token.children or ():
+                if child.type == "text":
+                    parts.append(re.sub(r"\s+", " ", child.content))
+                elif child.type == "code_inline":
+                    parts.append(child.content)
+                elif child.type == "softbreak":
+                    parts.append(" ")
+                elif child.type == "hardbreak":
+                    parts.append("\n")
+                elif child.type == "image":
+                    parts.append("🖼  ")
+                    parts.extend(label.content for label in child.children or ())
+            blocks.append("".join(parts))
+    return Content("\n\n".join(blocks)).plain
+
+
+_ACTIVE_OVERVIEW_MATCH = "bold reverse"
+
+
+class _OverviewResult(Static):
+    class LayoutChanged(Message):
+        pass
+
+    def on_resize(self) -> None:
+        self.post_message(self.LayoutChanged())
+
+
+@dataclass
+class _OverviewSearch:
+    focus: Widget | None
+    scroll_y: float
+    text: str | None = None
+    matches: list[re.Match[str]] = field(default_factory=list)
+    index: int = 0
 
 
 class NitroTUI(App[int]):
@@ -932,7 +1133,9 @@ class NitroTUI(App[int]):
         Binding("g", "toggle_logs", "Follow/pause logs", show=False),
         Binding("f3", "search_next(1)", "Next match", show=False),
         Binding("shift+f3", "search_next(-1)", "Previous match", show=False),
-        Binding("enter", "open", "Open"),
+        Binding("enter", "focus_overview_search", "Read statement", show=False, priority=True),
+        Binding("escape", "close_overview_search", "Close search", show=False, priority=True),
+        Binding("enter", "open", "Open", priority=True),
         Binding("escape", "back", "Back", show=False),
         Binding("h", "left", "Left", show=False),
         Binding("left", "left", "Left", show=False),
@@ -1137,18 +1340,16 @@ class NitroTUI(App[int]):
         padding-top: 1;
     }
 
-    #overview-search-result { display: none; height: auto; }
-    #overview-search-result.-open { display: block; }
-
-    #overview-filter {
+    #overview-search {
         display: none;
-        height: 3;
-        margin-bottom: 1;
+        dock: top;
+        height: auto;
+        background: $surface;
     }
 
-    #overview-filter.-open {
-        display: block;
-    }
+    #overview-filter { height: 3; }
+    #overview-match-count { height: auto; }
+    #overview-search-result { display: none; height: auto; }
 
     #status-line {
         height: 1;
@@ -1358,6 +1559,8 @@ class NitroTUI(App[int]):
         self._submission_poller: Worker | None = None
         self._submission_final_busy = False
         self._entity_filter: _EntityFilterEdit | None = None
+        self._overview_source = ""
+        self._overview_search: _OverviewSearch | None = None
         self._entity_render_lock = asyncio.Lock()
         self._rendered_filters: dict[str, str] = {}
         self.current_contest: dict[str, Any] | None = None
@@ -1373,8 +1576,11 @@ class NitroTUI(App[int]):
         self._login_open = False
         self.manager_client = manager_client
         self.play_snapshot: dict[str, Any] = {}
-        self.play_operations: dict[tuple[str, str], dict] = {}
+        self.play_operations: dict[tuple[str, str], _PlayOperation] = {}
+        self._play_action_generation = 0
+        self._play_operation_timer: Timer | None = None
         self.log_lines: deque[str] = deque(maxlen=2000)
+        self._unrendered_log_lines = 0
         self.logs_following = False
         self.log_generation = 0
         self.log_reference: tuple[str, str] | None = None
@@ -1406,8 +1612,10 @@ class NitroTUI(App[int]):
                 )
                 with ContentSwitcher(initial="view-overview", id="task-views"):
                     with VerticalScroll(id="view-overview", classes="task-view"):
-                        yield Input(placeholder="Search statement · F3 next · Shift+F3 previous · Esc close", id="overview-filter")
-                        yield Static("", id="overview-search-result", markup=False)
+                        with VerticalGroup(id="overview-search"):
+                            yield Input(placeholder="Search statement", id="overview-filter")
+                            yield Static("", id="overview-match-count", markup=False)
+                        yield _OverviewResult("", id="overview-search-result", markup=False)
                         yield Markdown(
                             "Select a contest to begin.",
                             id="overview",
@@ -1446,10 +1654,9 @@ class NitroTUI(App[int]):
                     with VerticalScroll(id="view-play", classes="task-view"):
                         with Horizontal(classes="dialog-actions"):
                             yield Button("Cancel operation", id="play-cancel", disabled=True)
-                            yield Button("Follow logs", id="play-follow")
+                            yield Button("Follow logs", id="play-follow", disabled=True)
                         yield Static("", id="play-operation", markup=False)
-                        with VerticalScroll(id="play-log-scroll"):
-                            yield Static("", id="play-live-logs", markup=False)
+                        yield Log(id="play-log-scroll", max_lines=self.log_lines.maxlen)
                         yield Static(
                             "Select a contest to inspect local play.",
                             id="play-content",
@@ -1472,7 +1679,7 @@ class NitroTUI(App[int]):
         self._focus_active()
         self.authenticate()
 
-    def on_resize(self, event: Any) -> None:
+    def on_resize(self, event: events.Resize) -> None:
         self._apply_layout(event.size.width, event.size.height)
 
     def _apply_layout(self, width: int, height: int) -> None:
@@ -1508,6 +1715,8 @@ class NitroTUI(App[int]):
         self.query_one("#status-line").display = self.layout_mode != "too-small"
         self.query_one(Footer).display = self.layout_mode != "too-small"
         self._mark_focus()
+        if self.active_view == 4:
+            self._render_play_operation()
 
     def _restore_cache(self) -> None:
         self.contests = cached_items("contests", "all") or cached_items(
@@ -1604,6 +1813,8 @@ class NitroTUI(App[int]):
             self.render_submissions_worker()
 
     def _clear_task_context(self) -> None:
+        self._close_overview_search()
+        self._overview_source = ""
         self.task_generation += 1
         self.current_task = None
         self.categories = []
@@ -1614,7 +1825,11 @@ class NitroTUI(App[int]):
         self._clear_submission_context()
 
     def set_status(self, message: str, kind: str = "") -> None:
-        status = self.query_one("#status-line", Static)
+        statuses = self.query("#status-line")
+        if not statuses:
+            # A queued worker can report after the main screen starts teardown.
+            return
+        status = statuses.first(Static)
         status.remove_class("-error", "-success", "-warning")
         if kind:
             status.add_class(f"-{kind}")
@@ -1780,6 +1995,7 @@ class NitroTUI(App[int]):
 
     @on(ListView.Highlighted, "#contest-list")
     def contest_highlighted(self, event: ListView.Highlighted) -> None:
+        self._refresh_context_bindings()
         if (
             isinstance(event.item, EntityItem)
             and event.item is event.list_view.highlighted_child
@@ -1789,6 +2005,7 @@ class NitroTUI(App[int]):
 
     @on(ListView.Highlighted, "#task-list")
     def task_highlighted(self, event: ListView.Highlighted) -> None:
+        self._refresh_context_bindings()
         if (
             isinstance(event.item, EntityItem)
             and event.item is event.list_view.highlighted_child
@@ -1839,8 +2056,7 @@ class NitroTUI(App[int]):
     def open_contest(self, contest: dict[str, Any]) -> None:
         self._close_entity_filter()
         self._pause_logs()
-        self.query_one("#play-log-scroll", VerticalScroll).remove_class("-open")
-        self.query_one("#play-operation", Static).update("")
+        self.query_one("#play-log-scroll", Log).remove_class("-open")
         self.contest_generation += 1
         self._clear_task_context()
         self.play_snapshot = {}
@@ -1859,9 +2075,13 @@ class NitroTUI(App[int]):
         self._focus_active()
         self.set_status("Cached tasks shown · refreshing…")
         self.refresh_tasks()
+        self._render_play_operation()
+        if self._play_view_visible((org, comp)):
+            self.refresh_play_status()
 
     def open_task(self, task: dict[str, Any]) -> None:
         self._close_entity_filter()
+        self._close_overview_search()
         self.task_generation += 1
         self._clear_submission_context()
         self.current_task = task
@@ -1887,9 +2107,12 @@ class NitroTUI(App[int]):
             or "No statement is available."
         ).strip()
         markdown = statement if statement.startswith("#") else f"# {title}\n\n{statement}"
-        self.overview_source = markdown
         self.query_one("#overview", Markdown).update(markdown)
-        self._update_overview_search()
+        if markdown != self._overview_source:
+            self._overview_source = markdown
+            if self._overview_search is not None:
+                self._overview_search.text = None
+                self._update_overview_search()
 
     def _render_view_nav(self) -> None:
         self._refresh_context_bindings()
@@ -1936,8 +2159,7 @@ class NitroTUI(App[int]):
             self._stop_submission_list_refresh()
         if self.active_view != 4:
             self._pause_logs()
-        elif self.current_contest:
-            self._render_play_operation()
+        self._render_play_operation()
         if self.active_view == 3:
             self.render_submissions_worker()
             self.refresh_submissions()
@@ -2142,6 +2364,7 @@ class NitroTUI(App[int]):
 
     def _render_task_files(self, categories: list[str] | None, *, cached: bool = False) -> None:
         self.categories = categories or []
+        self._refresh_context_bindings()
         view = self.query_one("#data-content", Static)
         if categories is None:
             view.update("Loading task data…")
@@ -2186,56 +2409,103 @@ class NitroTUI(App[int]):
                 self._network_error("Could not load task data", exc)
 
     def _update_overview_search(self) -> None:
-        fields = self.query("#overview-filter")
-        results = self.query("#overview-search-result")
-        if not fields or not results:
+        search = self._overview_search
+        if search is None:
             return
-        field = fields.first(Input)
-        source = getattr(self, "overview_source", "") or str((self.current_task or {}).get("statement") or "")
-        query = field.value
-        result = results.first(Static)
-        active = bool(query and field.has_class("-open"))
-        result.set_class(active, "-open")
-        self.query_one("#overview", Markdown).display = not active
-        self.overview_matches = list(re.finditer(re.escape(query), source, re.IGNORECASE)) if query else []
-        if not active:
+        query = self.query_one("#overview-filter", Input).value
+        if query and search.text is None:
+            search.text = _visible_statement(self._overview_source)
+        search.matches = (
+            list(re.finditer(re.escape(query), search.text or "", re.IGNORECASE)) if query else []
+        )
+        search.index = 0
+        self.query_one("#overview", Markdown).display = not query
+        self.query_one("#overview-search-result", Static).display = bool(query)
+        self._render_overview_search(search, has_query=bool(query))
+        self._refresh_context_bindings()
+
+    def _render_overview_search(self, search: _OverviewSearch, *, has_query: bool = True) -> None:
+        count = len(search.matches)
+        self.query_one("#overview-match-count", Static).update(
+            f"Match {search.index + 1 if count else 0}/{count}" if has_query else ""
+        )
+        text = search.text if has_query else ""
+        result = self.query_one("#overview-search-result", Static)
+        if not count:
+            result.update(text or "")
             return
-        count = len(self.overview_matches)
-        self.overview_match_index = getattr(self, "overview_match_index", 0) % max(1, count)
-        text = Text(source)
-        for index, match in enumerate(self.overview_matches):
-            text.stylize("bold reverse" if index == self.overview_match_index else "underline", match.start(), match.end())
-        result.update(text)
-        if self.query("#status-line"):
-            self.set_status(f"Match {self.overview_match_index + 1 if count else 0}/{count} · F3 next · Shift+F3 previous · Esc closes")
-        if count:
+
+        start = search.matches[search.index].start()
+        assert text is not None
+        result.update(Content(
+            text[:start] + ">" + text[start:],
+            spans=[
+                Span(
+                    match.start() + (index > search.index),
+                    match.end() + (index >= search.index),
+                    _ACTIVE_OVERVIEW_MATCH if index == search.index else "underline",
+                )
+                for index, match in enumerate(search.matches)
+            ],
+        ))
+        self.call_after_refresh(self._scroll_overview_match)
+
+    @on(_OverviewResult.LayoutChanged)
+    def overview_result_resized(self) -> None:
+        if self._overview_search is not None:
             self.call_after_refresh(self._scroll_overview_match)
 
     def _scroll_overview_match(self) -> None:
-        from textual.geometry import Region
-        if not getattr(self, "overview_matches", []):
+        if not self._overview_search or not self._overview_search.matches or not self.query("#main"):
             return
-        match = self.overview_matches[self.overview_match_index]
         result = self.query_one("#overview-search-result", Static)
-        prefix = Text(self.overview_source[:match.start()])
-        row = max(0, len(prefix.wrap(self.console, max(1, result.content_region.width))) - 1)
-        self.query_one("#view-overview", VerticalScroll).scroll_to_region(
-            Region(0, result.virtual_region.y + row, 1, 1), animate=False, top=True, immediate=True,
-        )
+        width = result.content_region.width
+        content = result.content
+        if width <= 0 or not isinstance(content, Content):
+            return
+        for row, line in enumerate(content.wrap(width)):
+            if any(span.style == _ACTIVE_OVERVIEW_MATCH for span in line.spans):
+                self.query_one("#view-overview", VerticalScroll).scroll_to_region(
+                    Region(0, result.virtual_region.y + row, 1, 1), spacing=result.dock_gutter,
+                    animate=False, top=True, immediate=True, x_axis=False,
+                )
+                break
 
     def action_search_next(self, direction: int) -> None:
-        if self.active_view == 1 and self.query_one("#overview-filter", Input).has_class("-open"):
-            self.overview_match_index = getattr(self, "overview_match_index", 0) + direction
-            self._update_overview_search()
+        search = self._overview_search
+        if search and search.matches:
+            search.index = (search.index + direction) % len(search.matches)
+            self._render_overview_search(search)
+
+    def action_focus_overview_search(self) -> None:
+        self.query_one("#view-overview", VerticalScroll).focus(scroll_visible=False)
+
+    def action_close_overview_search(self) -> None:
+        self._close_overview_search(restore_focus=True)
+
+    def _close_overview_search(self, *, restore_focus: bool = False) -> None:
+        search = self._overview_search
+        if search is None:
+            return
+        self._overview_search = None
+        field = self.query_one("#overview-filter", Input)
+        with field.prevent(Input.Changed):
+            field.value = ""
+        self.query_one("#overview-search").display = False
+        self.query_one("#overview-match-count", Static).update("")
+        result = self.query_one("#overview-search-result", Static)
+        result.display = False
+        result.update("")
+        self.query_one("#overview", Markdown).display = True
+        if restore_focus:
+            self.set_focus(search.focus, scroll_visible=False)
+            viewport = self.query_one("#view-overview", VerticalScroll)
+            self.call_after_refresh(viewport.scroll_to, y=search.scroll_y, animate=False, immediate=True)
+        self._refresh_context_bindings()
 
     @on(Input.Changed, "#overview-filter")
     def overview_filter_changed(self) -> None:
-        self.overview_match_index = 0
         self._update_overview_search()
-
-    @on(Input.Submitted, "#overview-filter")
-    def overview_filter_submitted(self) -> None:
-        self.query_one("#view-overview", VerticalScroll).focus()
 
     @staticmethod
     def _submission_key(submission: dict[str, Any]) -> tuple[str, str]:
@@ -2667,11 +2937,15 @@ class NitroTUI(App[int]):
                 self._network_error("Could not load submission", exc)
 
     @work(group="play-status", exclusive=True)
-    async def refresh_play_status(self) -> None:
-        if not self.current_contest:
+    async def refresh_play_status(self, *, announce: bool = True) -> None:
+        reference = self._play_reference()
+        if reference is None:
             return
         generation = self.contest_generation
-        org, comp = contest_ref(self.current_contest)
+        org, comp = reference
+        previous = self.play_operations.get(reference)
+        accepted_generation = previous.generation if previous else 0
+        previous_status = previous.status if previous else None
         try:
             client = self._manager()
             snapshot, log_value = await asyncio.gather(
@@ -2681,8 +2955,27 @@ class NitroTUI(App[int]):
             if not self._contest_is_current(generation, org, comp):
                 return
             self.play_snapshot = snapshot
-            if isinstance(snapshot.get("operation"), dict):
-                self.play_operations[(org, comp)] = snapshot["operation"]
+            record = _play_record(snapshot.get("operation"), reference)
+            current = self.play_operations.get(reference)
+            same_selection = current is previous and (
+                current is None or current.generation == accepted_generation
+            )
+            if record and same_selection:
+                if current is not None and current.id == record["id"]:
+                    current.apply_snapshot(record)
+                else:
+                    created_at = _play_timestamp(record.get("created_at"))
+                    if current is None or (
+                        created_at is not None
+                        and (created_at, record["id"]) > (current.created_at, current.id)
+                    ):
+                        current = _PlayOperation(
+                            record["id"], _play_text(record.get("action"), limit=128) or "?",
+                            created_at if created_at is not None else time.time(),
+                            generation=accepted_generation,
+                        )
+                        current.apply_snapshot(record)
+                        self.play_operations[reference] = current
             self._render_play_operation()
             status = {
                 **snapshot,
@@ -2707,18 +3000,24 @@ class NitroTUI(App[int]):
                 "logs": log_value.get("logs") or "",
             }
             self.query_one("#play-content", Static).update(play_details(status))
-            self.set_status(f"Play: {status.get('state') or 'unknown'}", "success")
+            if announce and same_selection and self._play_view_visible(reference):
+                if current and current.status in _PLAY_TERMINAL_STATUSES:
+                    self._announce_play_outcome(current)
+                elif previous is None or previous.status == previous_status:
+                    self.set_status(f"Play: {status.get('state') or 'unknown'}", "success")
         except Exception as exc:
             if not self._contest_is_current(generation, org, comp):
                 return
             self.play_snapshot = {}
+            detail = _play_text(exc)
             self.query_one("#play-content", Static).update(
                 "PLAY MANAGER UNAVAILABLE\n\n"
-                f"{exc}\n\nInstall or repair with:\n"
+                f"{detail}\n\nInstall or repair with:\n"
                 "naij play manager install --yes\n\n"
                 "Stable dashboard: http://localhost:51123/nitro/"
             )
-            self.set_status(f"Could not load Play status: {exc}", "error")
+            if announce and self._play_view_visible(reference):
+                self.set_status(f"Could not load Play status: {detail}", "error")
 
     def action_view(self, number: int) -> None:
         if number < 1 or number > 4:
@@ -2732,6 +3031,52 @@ class NitroTUI(App[int]):
         self._apply_layout(self.size.width, self.size.height)
         self._focus_active()
 
+    def _entity_list_name(self) -> str | None:
+        if self.active_pane == "contests":
+            return "contest"
+        if self.active_pane == "tasks" and self.current_contest:
+            return "task"
+        if self._submission_view_active() and self.current_contest and self.current_task:
+            return "submission"
+        return None
+
+    def _can_search_overview(self) -> bool:
+        return bool(
+            self.active_pane == "right" and self.active_view == 1
+            and self.current_contest and self.current_task
+        )
+
+    def _can_use_task(self) -> bool:
+        return bool(self._entity_filter is None and self.current_contest and self.current_task)
+
+    def _can_download(self) -> bool:
+        return self._can_use_task() and bool(self.categories)
+
+    def _can_open_play_menu(self) -> bool:
+        return self._entity_filter is None and bool(self.current_contest)
+
+    def _can_toggle_logs(self) -> bool:
+        return self._can_open_play_menu() and self.active_pane == "right" and self.active_view == 4
+
+    def _open_play_from_view(self) -> bool:
+        return bool(self._can_toggle_logs() and self.focused and self.focused.id == "view-play")
+
+    def _can_refresh(self) -> bool:
+        return self._entity_filter is None and (
+            self.active_pane == "contests"
+            or bool(self.current_contest and (self.active_pane == "tasks" or self.active_view == 4))
+            or self._can_use_task()
+        )
+
+    def _open_target(self) -> EntityItem | None:
+        name = self._entity_list_name()
+        focused = self.focused
+        if name and isinstance(focused, ListView) and focused.id == f"{name}-list":
+            item = focused.highlighted_child
+            if isinstance(item, EntityItem):
+                return item
+        return None
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         edit = self._entity_filter
         if action in {
@@ -2740,30 +3085,56 @@ class NitroTUI(App[int]):
             if edit is None or self.focused is not edit.field:
                 return False
             if action == "complete_entity_filter":
-                return edit.field.cursor_at_end and edit.field.selection.is_empty
+                return (
+                    edit.field.cursor_at_end and edit.field.selection.is_empty
+                    and isinstance(edit.view.highlighted_child, EntityItem)
+                )
             return True
-        if edit is not None and action in {
-            "open", "refresh", "download", "submit", "toggle_final",
-            "play_menu", "cancel_play", "toggle_logs", "view", "search_next",
-        }:
+        if action == "filter":
+            return edit is None and (self._can_search_overview() or self._entity_list_name() is not None)
+        if action == "search_next":
+            return bool(self._overview_search and self._overview_search.matches)
+        if action == "focus_overview_search":
+            return bool(self._overview_search and self.focused and self.focused.id == "overview-filter")
+        if action == "close_overview_search":
+            return self._overview_search is not None and not isinstance(self.screen, ModalScreen)
+        if action == "back":
+            return self.active_pane != "contests" and edit is None and self._overview_search is None
+        if action == "open":
+            return edit is None and (self._open_target() is not None or self._open_play_from_view())
+        if action == "refresh":
+            return self._can_refresh()
+        if action == "download":
+            return self._can_download()
+        if action == "submit":
+            return self._can_use_task()
+        if action == "toggle_final":
+            return self._can_toggle_final()
+        if action == "cancel_play":
+            return self._can_cancel_play()
+        if action == "toggle_logs":
+            return self._can_toggle_logs()
+        if action == "play_menu":
+            return self._can_open_play_menu()
+        if action == "view" and edit is not None:
             return False
         return super().check_action(action, parameters)
 
     def action_filter(self) -> None:
         if self._entity_filter is not None:
             return
-        if self.active_pane == "right" and self.active_view == 1:
-            self.overview_original_scroll = self.query_one("#view-overview", VerticalScroll).scroll_y
-            self.query_one("#overview-filter", Input).add_class("-open").focus()
-            self._apply_layout(self.size.width, self.size.height)
+        if self._can_search_overview():
+            field = self.query_one("#overview-filter", Input)
+            if self._overview_search is None:
+                viewport = self.query_one("#view-overview", VerticalScroll)
+                self._overview_search = _OverviewSearch(self.focused, viewport.scroll_y)
+                self.query_one("#overview-search").display = True
+            field.focus(scroll_visible=False)
+            self._refresh_context_bindings()
             return
-        if self.active_pane == "right" and self.active_view == 3:
-            name = "submission"
-        elif self.active_pane == "contests":
-            name = "contest"
-        else:
-            self.active_pane = "tasks"
-            name = "task"
+        name = self._entity_list_name()
+        if name is None:
+            return
         field = self.query_one(f"#{name}-filter", Input)
         view = self.query_one(f"#{name}-list", ListView)
         highlight = self._highlight_key(view)
@@ -2774,11 +3145,6 @@ class NitroTUI(App[int]):
         self._update_entity_filter_controls()
 
     def _update_entity_filter_controls(self) -> None:
-        editing = self._entity_filter is not None
-        self.query_one("#new-submission", Button).disabled = editing
-        self.query_one("#play-follow", Button).disabled = editing
-        operation = self.play_operations.get(contest_ref(self.current_contest), {}) if self.current_contest else {}
-        self.query_one("#play-cancel", Button).disabled = editing or operation.get("status") not in {"queued", "running"}
         self._update_final_button()
         self._refresh_context_bindings()
 
@@ -2834,35 +3200,22 @@ class NitroTUI(App[int]):
             self._close_entity_filter(focus_list=True)
 
     def action_open(self) -> None:
-        focused = self.focused
-        if isinstance(focused, Input):
+        if self._entity_filter is not None:
             return
-        if self.active_pane == "contests":
-            view = self.query_one("#contest-list", ListView)
-            if view.index is None or view.index >= len(self.visible_contests):
-                return
-            self.open_contest(self.visible_contests[view.index])
+        item = self._open_target()
+        if item is None:
+            if self._open_play_from_view():
+                self.action_play_menu()
+        elif self.active_pane == "contests":
+            self.open_contest(item.entity)
         elif self.active_pane == "tasks":
-            view = self.query_one("#task-list", ListView)
-            if view.index is None or view.index >= len(self.visible_tasks):
-                return
-            self.open_task(self.visible_tasks[view.index])
-        elif self.active_view == 3:
-            item = self.query_one("#submission-list", ListView).highlighted_child
-            if isinstance(item, EntityItem):
-                self._open_submission(item)
-        elif self.active_view == 4:
-            self.action_play_menu()
+            self.open_task(item.entity)
+        else:
+            self._open_submission(item)
 
     def action_back(self) -> None:
-        field = self.query_one("#overview-filter", Input)
-        if self.active_view == 1 and field.has_class("-open"):
-            field.remove_class("-open")
-            field.value = ""
-            self._update_overview_search()
-            viewport = self.query_one("#view-overview", VerticalScroll)
-            viewport.focus()
-            self.call_after_refresh(viewport.scroll_to, y=getattr(self, "overview_original_scroll", 0), animate=False)
+        if self._overview_search is not None:
+            self.action_close_overview_search()
             return
         if isinstance(self.focused, Input):
             return
@@ -2904,14 +3257,14 @@ class NitroTUI(App[int]):
         view = self.focused
         if isinstance(view, (ListView, OptionList, SelectionList)):
             view.action_cursor_down()
-        elif isinstance(view, VerticalScroll):
+        elif isinstance(view, (VerticalScroll, Log)):
             view.scroll_down(immediate=True)
 
     def action_up(self) -> None:
         view = self.focused
         if isinstance(view, (ListView, OptionList, SelectionList)):
             view.action_cursor_up()
-        elif isinstance(view, VerticalScroll):
+        elif isinstance(view, (VerticalScroll, Log)):
             view.scroll_up(immediate=True)
 
     def action_next_pane(self) -> None:
@@ -2987,6 +3340,8 @@ class NitroTUI(App[int]):
     def _mark_focus(self) -> None:
         if not self.is_mounted:
             return
+        if self._overview_search is not None and not self._can_search_overview():
+            self._close_overview_search()
         self.query_one("#contest-pane").set_class(
             self.active_pane == "contests", "-focused"
         )
@@ -3025,6 +3380,7 @@ class NitroTUI(App[int]):
             self._mark_focus()
             if self.is_running:
                 self._sync_submission_view()
+                self._refresh_context_bindings()
 
     def _sync_submission_view(self) -> None:
         if self._submission_view_active():
@@ -3037,10 +3393,15 @@ class NitroTUI(App[int]):
     async def action_quit(self) -> None:
         self._stop_submission_reads()
         self._stop_submission_list_refresh()
+        self._pause_logs()
         await super().action_quit()
 
     def action_refresh(self) -> None:
-        if not self.session.state:
+        if not self._can_refresh():
+            return
+        if self.active_pane == "right" and self.active_view == 4:
+            self.refresh_play_status()
+        elif not self.session.state:
             self.require_login("Sign in to refresh.")
         elif self.active_pane == "contests":
             self.refresh_contests()
@@ -3049,59 +3410,76 @@ class NitroTUI(App[int]):
         elif self.active_view == 3:
             self.refresh_submissions()
             self.refresh_submission_details()
-        elif self.active_view == 4:
-            self.refresh_play_status()
-        elif self.current_task:
+        else:
             self.refresh_task()
             if self.active_view == 2:
                 self.refresh_categories()
 
-    def context_actions(self) -> list[str]:
-        if self._entity_filter is not None:
-            return ["accept_entity_filter", "complete_entity_filter", "cancel_entity_filter", "quit"]
+    def _active_context(self) -> tuple[str, tuple[str, ...]]:
+        if self._entity_filter:
+            return "List filter", (
+                "accept_entity_filter", "complete_entity_filter",
+                "move_entity_filter(-1)", "move_entity_filter(1)", "cancel_entity_filter",
+            )
+        if self._overview_search:
+            return "Overview search", (
+                "search_next(1)", "search_next(-1)", "focus_overview_search",
+                "close_overview_search", "help",
+            )
         if self.active_pane in {"contests", "tasks"}:
-            return ["filter", "open", "refresh", "help", "quit"]
-        if self.active_view == 1:
-            return ["filter", "download", "refresh", "help", "quit"] if self.current_task else ["help", "quit"]
-        if self.active_view == 2:
-            return ["download", "refresh", "help", "quit"] if self.current_task else ["help", "quit"]
-        if self.active_view == 3:
-            return (["toggle_final"] if self._can_toggle_final() else []) + ["submit", "filter", "help", "quit"]
-        operation = self.play_operations.get(contest_ref(self.current_contest), {}) if self.current_contest else {}
-        return (["cancel_play"] if operation.get("status") in {"queued", "running"} else ["refresh"]) + ["toggle_logs", "play_menu", "help", "quit"]
+            return self.active_pane.title(), ("filter", "open", "refresh", "help", "quit", "back")
+        return (
+            ("Overview", ("filter", "download", "refresh", "help", "quit", "submit", "back")),
+            ("Data", ("download", "refresh", "help", "quit", "back")),
+            ("Submissions", ("submit", "filter", "toggle_final", "refresh", "help", "open", "quit", "back")),
+            ("Play", ("cancel_play", "toggle_logs", "play_menu", "refresh", "help", "quit", "back")),
+        )[self.active_view - 1]
+
+    def _available_context_actions(self, actions: Iterable[str]) -> list[str]:
+        return [
+            action for action in actions
+            if self.check_action(action.partition("(")[0], ()) is True
+        ]
+
+    def context_actions(self) -> list[str]:
+        return self._available_context_actions(self._active_context()[1])[:5]
 
     def _refresh_context_bindings(self) -> None:
-        if not self.is_running or not self.screen_stack:
+        if not self.is_running or not self.screen_stack or not self.query("#main"):
             return
-        visible = set(self.context_actions())
-        primary_keys = {binding.key for binding in self.BINDINGS if binding.action in visible and binding.key != "ctrl+d"}
-        # Only presentation changes: hidden bindings still work in other panes.
+        self.query_one("#new-submission", Button).disabled = not self._can_use_task()
+        self.query_one("#play-follow", Button).disabled = not self._can_toggle_logs()
+        self.query_one("#play-cancel", Button).disabled = not self._can_cancel_play()
+        visible = {
+            (binding.key, binding.action)
+            for binding in _action_bindings(self.BINDINGS, self.context_actions())
+        }
         for key, bindings in self._bindings.key_to_bindings.items():
-            self._bindings.key_to_bindings[key] = [replace(binding, show=binding.action in visible and key in primary_keys) for binding in bindings]
+            if any(binding.show != ((key, binding.action) in visible) for binding in bindings):
+                self._bindings.key_to_bindings[key] = [
+                    replace(binding, show=(key, binding.action) in visible) for binding in bindings
+                ]
         self.refresh_bindings()
 
     def action_help(self) -> None:
-        if self.active_pane == "contests":
-            context = "Contests: / filters contests; Enter opens the highlighted competition."
-        elif self.active_pane == "tasks":
-            context = "Tasks: / filters tasks; Enter opens the highlighted task."
-        else:
-            context = (
-                "Overview: / searches locally; F3/Shift+F3 move matches; Esc restores the statement.",
-                "Data: d opens downloads; Space selects categories in the form.",
-                "Submissions: / filters rows; Tab toggles list/detail; j/k scroll feedback; f toggles final selection with confirmation.",
-                "Play: p actions; c cancels the displayed active operation; g follows/pauses logs; r refreshes status.",
-            )[self.active_view - 1]
-        hints = [f"{binding.key}: {binding.description}" for binding in self.BINDINGS if binding.action in self.context_actions() and binding.key != "ctrl+d"]
-        self.push_screen(HelpScreen(context + "\n" + " · ".join(hints)))
+        title, actions = self._active_context()
+        shortcuts = _action_bindings(self.BINDINGS, self._available_context_actions(actions))
+        navigation = ("up", "down", "left", "right", "back", "next_pane", "previous_pane", "quit")
+        if self.current_task:
+            navigation += ("view(1)", "view(2)", "view(3)")
+        if self.current_contest:
+            navigation += ("view(4)",)
+        shown = {binding.action for binding in shortcuts}
+        self.push_screen(HelpScreen(title, shortcuts, _action_bindings(
+            self.BINDINGS,
+            (action for action in self._available_context_actions(navigation) if action not in shown),
+        )))
 
     def action_download(self) -> None:
-        if not self.current_task:
-            self.set_status("Select a task before downloading.", "error")
-        elif not self.session.state:
+        if not self._can_download():
+            return
+        if not self.session.state:
             self.require_login("Sign in before downloading.")
-        elif not self.categories:
-            self.set_status("No downloadable categories are available.", "error")
         else:
             self.download_flow()
 
@@ -3179,11 +3557,9 @@ class NitroTUI(App[int]):
         self.push_screen(TextReportScreen("Download results", message, "\n\n".join(sections)))
 
     def action_submit(self) -> None:
-        if self._entity_filter is not None:
+        if not self._can_use_task():
             return
-        if not self.current_task:
-            self.set_status("Select a task before submitting.", "error")
-        elif not self.session.state:
+        if not self.session.state:
             self.require_login("Sign in before submitting.")
         else:
             self.submit_flow()
@@ -3315,24 +3691,38 @@ class NitroTUI(App[int]):
             self._submission_poll_key = request
             self._submission_poller = self.poll_submission(request)
 
+    def _play_reference(self) -> tuple[str, str] | None:
+        return contest_ref(self.current_contest) if self.current_contest else None
+
+    def _play_view_visible(self, reference: tuple[str, str]) -> bool:
+        return (
+            self.is_running and self.active_view == 4
+            and self.layout_mode != "too-small"
+            and (self.layout_mode != "compact" or self.active_pane == "right")
+            and self._play_reference() == reference
+        )
+
     def action_play_menu(self) -> None:
-        if not self.current_contest:
+        reference = self._play_reference()
+        if reference is None:
             self.set_status("Select a contest before using Play.", "error")
-        else:
-            self.play_menu_flow()
+        elif self._can_open_play_menu():
+            self.play_menu_flow(reference, self.contest_generation)
 
     @work(group="play-menu", exclusive=True)
-    async def play_menu_flow(self) -> None:
+    async def play_menu_flow(self, reference: tuple[str, str], generation: int) -> None:
+        if not self._contest_is_current(generation, *reference):
+            return
         action = await self.push_screen_wait(
             PlayMenu(
                 str(self.play_snapshot.get("workspace_state") or "missing"),
                 str(self.play_snapshot.get("image_state") or "missing"),
             )
         )
-        if not action:
+        if not action or not self._contest_is_current(generation, *reference):
             return
         if action in {"delete-container", "delete-image"}:
-            org, comp = contest_ref(self.current_contest or {})
+            org, comp = reference
             message = (
                 f"Remove containers and network for {org}/{comp}?\n"
                 "Workspace data will be preserved."
@@ -3340,52 +3730,101 @@ class NitroTUI(App[int]):
                 else f"Delete cached competition images for {org}/{comp}?\n"
                 "Workspace data will be preserved; images must be pulled again."
             )
-            confirmed = await self.push_screen_wait(
-                ConfirmScreen(message)
-            )
-            if not confirmed:
+            if not await self.push_screen_wait(ConfirmScreen(message)):
                 return
-        await self.perform_play_action(action)
+            if not self._contest_is_current(generation, *reference):
+                return
+        self.run_worker(self.perform_play_action(action, reference), group="play-operation")
 
-    def _render_play_operation(self) -> None:
-        reference = contest_ref(self.current_contest) if self.current_contest else None
-        operation = self.play_operations.get(reference, {})
-        cancellable = operation.get("status") in {"queued", "running"}
-        self.query_one("#play-cancel", Button).disabled = self._entity_filter is not None or not cancellable
-        if not operation:
-            self.query_one("#play-operation", Static).update("")
+    def _cancel_target(self) -> tuple[tuple[str, str], _PlayOperation] | None:
+        reference = self._play_reference()
+        if reference is not None and self._entity_filter is None and self._play_view_visible(reference):
+            operation = self.play_operations.get(reference)
+            if operation is not None and operation.active and not operation.cancelling:
+                return reference, operation
+        return None
+
+    def _can_cancel_play(self) -> bool:
+        return self._cancel_target() is not None
+
+    def _render_play_operation(self, *, controls: bool = True) -> None:
+        widget = self.query("#play-operation")
+        if not widget:
             return
-        elapsed = max(0, time.time() - float(operation.get("created_at") or time.time()))
-        error = operation.get("error") or {}
-        text = (f"Operation {operation.get('id')} · {operation.get('action')} · {operation.get('status')}\n"
-                f"Stage: {operation.get('stage') or '?'} · {int(elapsed)}s\n{operation.get('message') or ''}")
-        if error:
-            text += "\n" + str(error.get("message") or error) + "\n" + "\n".join(error.get("logs") or [])
-        self.query_one("#play-operation", Static).update(text)
-        self._refresh_context_bindings()
+        reference = self._play_reference()
+        operation = self.play_operations.get(reference) if reference and self._play_view_visible(reference) else None
+        timer = self._play_operation_timer
+        if operation is not None and operation.active:
+            if timer is None:
+                self._play_operation_timer = self.set_interval(
+                    1, lambda: self._render_play_operation(controls=False),
+                )
+            elif controls:
+                timer.resume()
+        elif timer is not None:
+            timer.pause()
+        widget.first(Static).update(operation.label() if operation else "")
+        if controls:
+            self.query_one("#play-cancel", Button).disabled = not self._can_cancel_play()
+            self._refresh_context_bindings()
+
+    def _announce_play_outcome(self, operation: _PlayOperation) -> None:
+        status = operation.status
+        if status == "complete":
+            self.set_status(f"Play {operation.action} completed.", "success")
+        elif status == "cancelled":
+            self.set_status(f"Play {operation.action} cancelled.", "warning")
+        else:
+            detail = f": {operation.message}" if operation.message else "."
+            self.set_status(f"Play {operation.action} {status}{detail}", "error")
+
+    def _finish_play_operation(
+        self, reference: tuple[str, str], operation: _PlayOperation, snapshot: Any,
+    ) -> bool:
+        if self.play_operations.get(reference) is not operation:
+            return False
+        if operation.status in _PLAY_TERMINAL_STATUSES:
+            return True
+        record = _play_record(snapshot, reference, operation.id)
+        if record is None or record["status"] not in _PLAY_TERMINAL_STATUSES:
+            return False
+        operation.apply_snapshot(record)
+        if self._play_view_visible(reference):
+            self._render_play_operation()
+            self._announce_play_outcome(operation)
+            self.refresh_play_status(announce=False)
+        return True
 
     @on(Button.Pressed, "#play-cancel")
     def cancel_play_clicked(self) -> None:
         self.action_cancel_play()
 
     def action_cancel_play(self) -> None:
-        if self._entity_filter is None and self.active_view == 4 and self.current_contest:
-            reference = contest_ref(self.current_contest)
-            operation = self.play_operations.get(reference, {})
-            if operation.get("status") in {"queued", "running"}:
-                self.cancel_play_operation(reference, str(operation["id"]))
+        target = self._cancel_target()
+        if target is not None:
+            reference, operation = target
+            operation.cancelling = True
+            self._render_play_operation()
+            self.cancel_play_operation(reference, operation)
 
-    @work(group="play-cancel", exclusive=True)
-    async def cancel_play_operation(self, reference: tuple[str, str], operation_id: str) -> None:
+    @work(group="play-cancel")
+    async def cancel_play_operation(self, reference: tuple[str, str], operation: _PlayOperation) -> None:
+        if self.play_operations.get(reference) is not operation or not operation.active:
+            operation.cancelling = False
+            return
+        detail = "The manager did not confirm the terminal state."
+        snapshot = None
         try:
-            operation = await asyncio.to_thread(self._manager().cancel, operation_id)
-            self.play_operations[reference] = operation
-            if self.current_contest and contest_ref(self.current_contest) == reference:
-                self._render_play_operation()
-                self.set_status(f"Operation {operation_id}: {operation.get('status')}")
+            snapshot = await asyncio.to_thread(self._manager().cancel, operation.id)
         except Exception as exc:
-            if self.current_contest and contest_ref(self.current_contest) == reference:
-                self.set_status(f"Could not cancel operation: {exc}", "error")
+            detail = _play_text(exc) or detail
+        finally:
+            operation.cancelling = False
+        if self.play_operations.get(reference) is not operation:
+            return
+        if not self._finish_play_operation(reference, operation, snapshot) and self._play_view_visible(reference):
+            self._render_play_operation()
+            self.set_status(f"Could not confirm cancellation: {detail}", "warning")
 
     def _pause_logs(self) -> None:
         self.log_generation += 1
@@ -3398,64 +3837,114 @@ class NitroTUI(App[int]):
         self.action_toggle_logs()
 
     def action_toggle_logs(self) -> None:
-        if self._entity_filter is not None or self.active_view != 4 or not self.current_contest:
+        if not self._can_toggle_logs():
             return
         if self.logs_following:
             self._pause_logs()
             self.set_status("Logs paused · g resumes")
-        else:
-            reference = contest_ref(self.current_contest)
-            if self.log_reference != reference:
-                self.log_lines.clear()
-                self.log_reference = reference
-            self.logs_following = True
-            self.log_generation += 1
-            self.query_one("#play-follow", Button).label = "Pause logs"
-            self.query_one("#play-log-scroll", VerticalScroll).add_class("-open")
-            self.follow_play_logs(reference, self.log_generation)
+            return
+
+        reference = contest_ref(self.current_contest)
+        viewport = self.query_one("#play-log-scroll", Log)
+        if self.log_reference != reference:
+            self.log_lines.clear()
+            self._unrendered_log_lines = 0
+            viewport.clear()
+            self.log_reference = reference
+        self.logs_following = True
+        self.log_generation += 1
+        self.query_one("#play-follow", Button).label = "Pause logs"
+        viewport.add_class("-open")
+        viewport.focus()
+        self.follow_play_logs(reference, self.log_generation)
+
+    def _append_play_log(self, line: str) -> None:
+        self.log_lines.append(line)
+        if not self._unrendered_log_lines:
+            self.call_after_refresh(self._render_play_logs)
+        self._unrendered_log_lines += 1
+
+    def _render_play_logs(self) -> None:
+        count = self._unrendered_log_lines
+        if not count:
+            return
+        self._unrendered_log_lines = 0
+        viewport = self.query_one("#play-log-scroll", Log)
+        top = viewport.scroll_offset.y
+        following = viewport.is_vertical_scroll_end and not viewport.is_vertical_scrollbar_grabbed
+        evicted = max(0, len(viewport.lines) + count - len(self.log_lines))
+        start = max(0, len(self.log_lines) - count)
+        viewport.write_lines(
+            (line or "\n" for line in islice(self.log_lines, start, None)),
+            scroll_end=following,
+        )
+        if evicted:
+            if following:
+                viewport.refresh()
+            else:
+                # Each retained log line is one row. Keep the same top visible line.
+                viewport.scroll_to(y=max(0, top - evicted), animate=False, immediate=True)
+
+    def _merge_play_log_snapshot(self, snapshot: list[str]) -> None:
+        history = list(islice(reversed(self.log_lines), len(snapshot)))
+        overlap = len(history)
+        while overlap and any(history[i] != snapshot[overlap - i - 1] for i in range(overlap)):
+            overlap -= 1
+        for line in islice(snapshot, overlap, None):
+            self._append_play_log(line)
 
     @work(group="play-log-follow", exclusive=True)
     async def follow_play_logs(self, reference: tuple[str, str], generation: int) -> None:
-        replay = list(self.log_lines)[-200:]
-        replay_index = 0
+        first = True
+        remaining = 0
+        snapshot: list[str] | None = None
+        message = "Log stream ended"
         try:
-            async for line in self._manager().async_follow_logs(*reference):
-                if not self.current_contest or contest_ref(self.current_contest) != reference or self.active_view != 4:
-                    return
-                if replay_index < len(replay) and line == replay[replay_index]:
-                    replay_index += 1
-                    continue
-                replay_index = len(replay)
-                viewport = self.query_one("#play-log-scroll", VerticalScroll)
-                bottom = viewport.scroll_y >= viewport.max_scroll_y - 1
-                self.log_lines.append(line[:8192])
-                self.query_one("#play-live-logs", Static).update("\n".join(self.log_lines))
-                if bottom:
-                    self.call_after_refresh(viewport.scroll_end, animate=False)
-            if generation == self.log_generation:
-                self.set_status("Log stream ended · g retries", "error")
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if generation == self.log_generation:
-                self.set_status(f"Log stream disconnected: {exc} · g retries", "error")
+            async with aclosing(self._manager().async_follow_logs(*reference)) as stream:
+                async for record in stream:
+                    if (
+                        generation != self.log_generation
+                        or not self.current_contest
+                        or contest_ref(self.current_contest) != reference
+                        or self.active_view != 4
+                    ):
+                        return
+                    if first:
+                        first = False
+                        remaining = getattr(record, "tail_count", 0)
+                        if remaining and self.log_lines:
+                            snapshot = []
+                    line = record[:8192]
+                    if remaining:
+                        remaining -= 1
+                        if snapshot is not None:
+                            snapshot.append(line)
+                            if not remaining:
+                                self._merge_play_log_snapshot(snapshot)
+                                snapshot = None
+                            continue
+                    self._append_play_log(line)
+            if remaining:
+                message = "Log stream ended during its initial snapshot"
+        except (RuntimeError, OSError) as exc:
+            message = str(exc) if isinstance(exc, ManagerConnectionError) else "Log stream disconnected"
         finally:
             if generation == self.log_generation and self.is_mounted:
                 self.logs_following = False
-                self.query_one("#play-follow", Button).label = "Follow logs"
+                self.query_one("#play-follow", Button).label = "Retry logs"
+        if generation == self.log_generation and self.is_mounted:
+            self.set_status(f"{message} · g retries", "error")
 
-    async def perform_play_action(self, action: str) -> None:
-        if not self.current_contest:
+    async def perform_play_action(self, action: str, reference: tuple[str, str] | None = None) -> None:
+        reference = reference or self._play_reference()
+        if reference is None:
             return
-        org, comp = contest_ref(self.current_contest)
-        self.active_view = 4
-        self.active_pane = "right"
-        self._show_active_view()
-        self.set_status(f"Play {action}…")
-        reference = (org, comp)
-        accepted_id = None
-        def selected() -> bool:
-            return bool(self.current_contest and contest_ref(self.current_contest) == reference)
+        org, comp = reference
+        if self._play_reference() == reference:
+            if self.active_view != 4 or self.active_pane != "right":
+                self.action_view(4)
+            self.set_status(f"Play {action}…")
+        generation = self._play_action_generation
         try:
             client = self._manager()
             if action == "logs":
@@ -3464,62 +3953,103 @@ class NitroTUI(App[int]):
                 content = Text("RECENT LOGS\n\n", style="bold")
                 content.append(logs or "No recent logs.")
                 content.append("\n\np actions · r refresh", style="dim")
-                self.query_one("#play-content", Static).update(content)
-                self.set_status("Play logs loaded.", "success")
+                if self._play_view_visible(reference):
+                    self.query_one("#play-content", Static).update(content)
+                    self.set_status("Play logs loaded.", "success")
                 return
-            elif action == "open":
+            if action == "open":
                 open_info = await asyncio.to_thread(client.open_info, org, comp)
                 url = open_info.get("jupyter_url")
                 if not await asyncio.to_thread(webbrowser.open, str(url)):
                     raise RuntimeError(f"Open {url} manually")
-                self.set_status("Jupyter opened.", "success")
+                if self._play_view_visible(reference):
+                    self.set_status("Jupyter opened.", "success")
                 return
-            elif action == "dashboard":
+            if action == "dashboard":
                 url = f"{client.base_url}/nitro/"
                 if not await asyncio.to_thread(webbrowser.open, url):
                     raise RuntimeError(f"Open {url} manually")
-                self.set_status("Play dashboard opened.", "success")
+                if self._play_view_visible(reference):
+                    self.set_status("Play dashboard opened.", "success")
                 return
-            else:
-                accepted = await asyncio.to_thread(
-                    client.action,
-                    org,
-                    comp,
-                    action,
-                    pull="missing" if action in {"play", "recreate"} else None,
-                    wait_timeout=120 if action in {"play", "recreate"} else None,
-                )
-                accepted_id = str(accepted["operation_id"])
-                operation = accepted.get("operation") or {"id": accepted_id, "action": action, "status": "queued", "stage": "queued", "created_at": time.time()}
-                self.play_operations[reference] = operation
-                if selected():
+            self._play_action_generation += 1
+            generation = self._play_action_generation
+            accepted = await asyncio.to_thread(
+                client.action,
+                org,
+                comp,
+                action,
+                pull="missing" if action in {"play", "recreate"} else None,
+                wait_timeout=120 if action in {"play", "recreate"} else None,
+            )
+            accepted_id = accepted["operation_id"]
+        except Exception as exc:
+            current = self.play_operations.get(reference)
+            if self._play_view_visible(reference) and (current is None or current.generation <= generation):
+                self.set_status(f"Play {action} failed: {_play_text(exc)}", "error")
+            return
+
+        operation = self.play_operations.get(reference)
+        if operation is not None and operation.generation > generation:
+            return
+        if operation is None or operation.id != accepted_id:
+            operation = self.play_operations[reference] = _PlayOperation(accepted_id, action, time.time())
+        operation.generation = generation
+        record = _play_record(accepted.get("operation"), reference, accepted_id)
+        if record:
+            operation.apply_snapshot(record)
+        if self._play_view_visible(reference):
+            self._render_play_operation()
+            if operation.status in _PLAY_TERMINAL_STATUSES:
+                self._announce_play_outcome(operation)
+        if not operation.waiting and operation.status not in _PLAY_TERMINAL_STATUSES:
+            await self._watch_play_operation(client, reference, operation)
+
+    async def _watch_play_operation(
+        self, client: ManagerClient, reference: tuple[str, str], operation: _PlayOperation,
+    ) -> None:
+        def progress(event: dict[str, Any]) -> None:
+            if self.play_operations.get(reference) is operation and operation.active:
+                if operation.update_event(event, progress=True) and self._play_view_visible(reference):
                     self._render_play_operation()
-                def progress(event: dict) -> None:
-                    if self.play_operations.get(reference, {}).get("id") != accepted_id:
-                        return
-                    self.play_operations[reference].update(status="running", stage=event.get("stage"), message=event.get("message"))
-                    if selected():
-                        self._render_play_operation()
+
+        operation.waiting = True
+        try:
+            detail = ""
+            try:
                 result = await _wait_for_play_operation(
-                    client, accepted_id,
-                    timeout=None if action in {"pull", "play", "recreate"} else 600,
+                    client, operation.id,
+                    timeout=None if operation.action in {"pull", "play", "recreate"} else 600,
                     progress=progress,
                 )
-                self.play_operations[reference] = {**operation, **result, "status": result.get("status") or "complete"}
-            if selected():
-                self._render_play_operation()
-                self.set_status(f"Play {action} completed.", "success")
-                self.refresh_play_status()
-        except Exception as exc:
-            if accepted_id:
-                # Read the terminal record: cancellation can race completion.
-                try:
-                    self.play_operations[reference] = await asyncio.to_thread(client.operation, accepted_id)
-                except Exception:
-                    self.play_operations[reference].update(status="failed", message=str(exc))
-            if selected():
-                self._render_play_operation()
-                self.set_status(f"Play {action} failed: {exc}", "error")
+            except Exception as exc:
+                detail = _play_text(exc)
+                result = None
+            if self.play_operations.get(reference) is not operation:
+                return
+            if self._finish_play_operation(reference, operation, result):
+                return
+
+            # Waiting can raise for a real failure, cancellation, or a lost connection.
+            # Only the exact operation record can tell these outcomes apart.
+            try:
+                snapshot = await asyncio.to_thread(client.operation, operation.id)
+            except Exception as exc:
+                detail = detail or _play_text(exc)
+                snapshot = None
+            if self.play_operations.get(reference) is not operation:
+                return
+            if not self._finish_play_operation(reference, operation, snapshot):
+                operation.status = "unknown"
+                operation.failure = "The manager did not confirm the terminal state."
+                if detail:
+                    operation.failure += f"\n{detail}"
+                operation.finished_at = time.time()
+                if self._play_view_visible(reference):
+                    self._render_play_operation()
+                    self.set_status(f"Play {operation.action} outcome unknown. Refresh to check.", "warning")
+        finally:
+            operation.waiting = False
 
 
 def run_tui() -> int:

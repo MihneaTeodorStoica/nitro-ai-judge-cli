@@ -708,11 +708,15 @@ class OpenAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ndjson["x-stream-format"], "ndjson")
                 async with client.get(BASE_PATH + detail_url + "/logs/follow", headers=auth) as response:
                     self.assertEqual(response.content_type, "application/x-ndjson")
-                    for text in ("[redacted]", "safe line"):
+                    for index, text in enumerate(("[redacted]", "safe line")):
                         raw = await asyncio.wait_for(response.content.readline(), 2)
                         line = json.loads(raw)
                         validate(ndjson["x-stream-item-schema"], line)
                         self.assertIn(text, line["line"])
+                        if index == 0:
+                            self.assertEqual(line["tail_count"], 2)
+                        else:
+                            self.assertNotIn("tail_count", line)
 
 
 class HistoryTests(unittest.IsolatedAsyncioTestCase):

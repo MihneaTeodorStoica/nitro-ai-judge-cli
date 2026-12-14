@@ -6,7 +6,7 @@ import json
 import os
 import threading
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, AsyncGenerator, Callable, Iterator
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,6 +22,29 @@ OPERATION_STATUSES = (*ACTIVE_OPERATION_STATUSES, "complete", "failed", "cancell
 
 class ManagerConnectionError(RuntimeError):
     """The configured manager could not be reached or returned an unexpected response."""
+
+
+class _LogLine(str):
+    def __new__(cls, line: str, tail_count: int):
+        value = super().__new__(cls, line)
+        value.tail_count = tail_count
+        return value
+
+
+def _decode_log_line(raw: bytes, *, first: bool) -> str:
+    try:
+        event = json.loads(raw) if raw.endswith(b"\n") else None
+        if not isinstance(event, dict) or not isinstance(line := event.get("line"), str):
+            raise ValueError
+        line = line[:8192]
+        if "tail_count" in event:
+            count = event["tail_count"]
+            if not first or type(count) is not int or not 0 <= count <= 200:
+                raise ValueError
+            return _LogLine(line, count)
+        return line
+    except (ValueError, RecursionError) as exc:
+        raise ManagerConnectionError("Invalid Play log stream record") from exc
 
 
 def _operation_path(operation_id: str) -> str:
@@ -269,17 +292,8 @@ class ManagerClient:
         )
         try:
             with urllib.request.urlopen(request, timeout=None) as response:
-                for raw in response:
-                    try:
-                        event = json.loads(raw)
-                        line = event["line"]
-                        if not isinstance(line, str):
-                            raise TypeError
-                    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
-                        raise ManagerConnectionError(
-                            "Unexpected response from Play manager log stream"
-                        ) from exc
-                    yield line + "\n"
+                for index, raw in enumerate(response):
+                    yield _decode_log_line(raw, first=index == 0) + "\n"
         except urllib.error.HTTPError as exc:
             try:
                 parsed = json.loads(exc.read(65536) or b"{}")
@@ -299,27 +313,35 @@ class ManagerClient:
         except (OSError, urllib.error.URLError) as exc:
             raise ManagerConnectionError("Play log stream disconnected") from exc
 
-    async def async_follow_logs(self, org: str, competition: str):
-        """Cancellation closes the response/session immediately; no blocking worker."""
+    async def async_follow_logs(self, org: str, competition: str) -> AsyncGenerator[str, None]:
+        """Yield plain lines; the first may carry a ``tail_count`` attribute."""
         import aiohttp
+        from aiohttp.http_exceptions import LineTooLong
+
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=self.timeout)
         url = f"{self.base_url}{BASE_PATH}/api/v1/competitions/{org}/{competition}/logs/follow"
         headers = {"Authorization": f"Bearer {self.token}", "Accept": "application/x-ndjson"}
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, headers=headers, allow_redirects=False) as response:
-                if response.status != 200:
-                    raw = await response.content.read(65536)
-                    try:
-                        error = json.loads(raw).get("error", {})
-                    except (ValueError, AttributeError):
-                        error = {}
-                    raise ManagerConnectionError(str(error.get("message") or f"Play log stream HTTP {response.status}"))
-                async for raw in response.content:
-                    event = json.loads(raw)
-                    line = event.get("line")
-                    if not isinstance(line, str):
-                        raise ManagerConnectionError("Invalid Play log stream record")
-                    yield line[:8192]
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, headers=headers, allow_redirects=False) as response:
+                    if response.status != 200:
+                        raw = await response.content.read(65536)
+                        try:
+                            error = json.loads(raw).get("error")
+                        except (ValueError, AttributeError):
+                            error = None
+                        message = error.get("message") if isinstance(error, dict) else None
+                        raise ManagerConnectionError(
+                            str(message or f"Play log stream HTTP {response.status}")
+                        )
+                    first = True
+                    async for raw in response.content:
+                        yield _decode_log_line(raw, first=first)
+                        first = False
+        except (ValueError, LineTooLong) as exc:
+            raise ManagerConnectionError("Invalid Play log stream record") from exc
+        except (aiohttp.ClientError, OSError) as exc:
+            raise ManagerConnectionError("Play log stream disconnected") from exc
 
     def put_credentials(self, credentials: dict[str, Any]) -> dict[str, Any]:
         return self._request("PUT", f"{BASE_PATH}/api/v1/credentials", credentials)

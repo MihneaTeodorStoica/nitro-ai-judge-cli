@@ -78,6 +78,12 @@ It describes bearer/session authentication, CSRF plus Origin requirements,
 framing with `x-stream-format` and link to the decoded event or line schema
 with `x-stream-item-schema`. No runtime OpenAPI dependency is installed.
 
+The log-follow stream sends up to 200 redacted recent lines before live output.
+Its first NDJSON record may include `tail_count`, the number of lines in that
+initial snapshot including the first record. A count of `0` means the first
+record is live. Older managers omit the field; clients can display those lines
+as they arrive. Each `line` is limited to 8,192 characters.
+
 `GET /nitro/api/v1/operations` is authenticated and returns redacted summaries
 ordered by newest creation time, with descending operation ID breaking ties.
 Filters are `competition`, `action`, and `status`; `limit` is 1–200 and `offset`

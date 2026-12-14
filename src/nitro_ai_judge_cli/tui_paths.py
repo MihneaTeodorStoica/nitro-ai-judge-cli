@@ -53,6 +53,8 @@ class PathInput(Input):
         Binding("ctrl+space", "request_paths", "List matching paths", show=False),
         Binding("up", "move_match(-1)", "Previous path", show=False),
         Binding("down", "move_match(1)", "Next path", show=False),
+        Binding("right", "accept_path", "Accept path", show=False),
+        Binding("right", "cursor_right", "Move cursor right", show=False),
         Binding("escape", "hide_paths", "Hide matching paths", show=False),
     ]
 
@@ -85,6 +87,7 @@ class PathInput(Input):
             self._choices.display = self._count.display = False
             self._choices.clear_options()
             self._paths.clear()
+            self.refresh_bindings()
         self._suggestion = ""
 
     def on_blur(self) -> None:
@@ -92,6 +95,10 @@ class PathInput(Input):
 
     def on_unmount(self) -> None:
         self._cancel_scan()
+
+    def watch_selection(self) -> None:
+        if self.is_mounted and self._paths:
+            self.refresh_bindings()
 
     def watch_value(self, value: str) -> None:
         if not self.is_mounted:
@@ -148,6 +155,7 @@ class PathInput(Input):
         self._count.update(f"{shown} {'match' if count == 1 else 'matches'}")
         self._choices.display = self._count.display = True
         self._preview_path(paths[0])
+        self.refresh_bindings()
         self.call_after_refresh(self._reveal_paths)
 
     def _reveal_paths(self) -> None:
@@ -165,6 +173,8 @@ class PathInput(Input):
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         if action in ("hide_paths", "move_match"):
             return bool(self._paths)
+        if action == "accept_path":
+            return self._choices.highlighted is not None and self.cursor_at_end
         return super().check_action(action, parameters)
 
     def action_move_match(self, direction: int) -> None:
@@ -190,9 +200,7 @@ class PathInput(Input):
             self.cursor_position = len(path)
             self.action_hide_paths()
 
-    def action_cursor_right(self, select: bool = False) -> None:
+    def action_accept_path(self) -> None:
         index = self._choices.highlighted
-        if not select and self.cursor_at_end and index is not None:
+        if index is not None:
             self._accept_path(index)
-        else:
-            super().action_cursor_right(select)

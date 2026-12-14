@@ -11,6 +11,9 @@ from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
 from nitro_ai_judge_cli import cli, play, play_manager_lifecycle, state, ui
 from nitro_ai_judge_cli.play_manager_client import ManagerClient
 from nitro_ai_judge_cli.play_manager_lifecycle import (
@@ -904,7 +907,7 @@ class ManagerClientTests(unittest.TestCase):
             def __exit__(self, *_args):
                 return False
 
-        response = Response([b'{"line":"first"}\n', b'{"line":"second"}\n'])
+        response = Response([b'{"line":"first","tail_count":1}\n', b'{"line":"second"}\n'])
         with patch("urllib.request.urlopen", return_value=response):
             lines = list(ManagerClient("http://localhost", "token").follow_logs("org", "contest"))
         self.assertEqual(lines, ["first\n", "second\n"])
@@ -942,6 +945,54 @@ class ManagerClientTests(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=error):
             with self.assertRaisesRegex(Exception, "stream disconnected"):
                 list(ManagerClient("http://localhost", "token").follow_logs("org", "contest"))
+
+
+class AsyncManagerLogTests(unittest.IsolatedAsyncioTestCase):
+    async def _follow(self, body: bytes, received: list[str]) -> None:
+        async def handler(_request):
+            return web.Response(body=body, content_type="application/x-ndjson")
+
+        app = web.Application()
+        app.router.add_get("/nitro/api/v1/competitions/org/contest/logs/follow", handler)
+        async with TestServer(app) as server:
+            client = ManagerClient(str(server.make_url("/")), "token")
+            async for line in client.async_follow_logs("org", "contest"):
+                received.append(line)
+
+    async def test_async_follow_keeps_string_lines_and_optional_snapshot_size(self) -> None:
+        for count in (None, 0, 2):
+            with self.subTest(count=count):
+                first = {"line": "first"}
+                if count is not None:
+                    first["tail_count"] = count
+                body = "\n".join((json.dumps(first), json.dumps({"line": "é" * 8193}), ""))
+                lines = []
+                await self._follow(body.encode(), lines)
+                self.assertEqual(lines, ["first", "é" * 8192])
+                self.assertEqual(getattr(lines[0], "tail_count", None), count)
+                self.assertFalse(hasattr(lines[1], "tail_count"))
+
+    async def test_async_follow_reports_bad_or_truncated_records_after_valid_lines(self) -> None:
+        for malformed in (
+            b"not-json\n",
+            b'["not an object"]\n',
+            b'{"line":4}\n',
+            b'{"line":"no LF"}',
+            b'{"line":"late metadata","tail_count":0}\n',
+        ):
+            with self.subTest(malformed=malformed):
+                lines = []
+                with self.assertRaisesRegex(play.ManagerConnectionError, "Invalid Play log stream record"):
+                    await self._follow(b'{"line":"kept","tail_count":0}\n' + malformed, lines)
+                self.assertEqual(lines, ["kept"])
+
+    async def test_async_follow_rejects_out_of_contract_snapshot_size(self) -> None:
+        for count in (-1, 201, True, None):
+            with self.subTest(count=count):
+                lines = []
+                with self.assertRaisesRegex(play.ManagerConnectionError, "Invalid Play log stream record"):
+                    await self._follow((json.dumps({"line": "first", "tail_count": count}) + "\n").encode(), lines)
+                self.assertEqual(lines, [])
 
 
 if __name__ == "__main__":
