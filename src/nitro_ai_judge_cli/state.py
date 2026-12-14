@@ -31,6 +31,10 @@ class StatePaths:
         return os.path.join(self.root, "state.json")
 
     @property
+    def cloud_session(self) -> str:
+        return os.path.join(self.root, "cloud-session.json")
+
+    @property
     def context(self) -> str:
         return os.path.join(self.root, "context.json")
 
@@ -77,6 +81,15 @@ def _harden_existing(paths: StatePaths) -> None:
                 os.chmod(path, 0o600)
             except OSError:
                 pass
+
+
+def inspect_state_paths() -> StatePaths:
+    """Resolve diagnostics paths without migration, writes, or permission changes."""
+    override = _cli_state_dir or clean_env_value("NAIJ_STATE_DIR") or clean_env_value("NITRO_STATE_DIR")
+    if override:
+        return StatePaths(os.path.abspath(os.path.expanduser(override)))
+    canonical, legacy = _default_roots()
+    return StatePaths(legacy if not os.path.exists(canonical) and os.path.exists(legacy) else canonical)
 
 
 def resolve_state_paths() -> StatePaths:
@@ -289,9 +302,12 @@ def mutate_context(change: Callable[[dict[str, Any]], None]) -> dict[str, Any]:
 def clear_context() -> None:
     def clear(context: dict[str, Any]) -> None:
         cache = context.get("cache")
+        owners = context.get("submission_cache_owners")
         context.clear()
         if isinstance(cache, dict):
             context["cache"] = cache
+            if isinstance(owners, dict):
+                context["submission_cache_owners"] = owners
 
     mutate_context(clear)
 
@@ -333,11 +349,10 @@ def selected_task_number(context: dict[str, Any] | None = None) -> str | None:
 
 def selected_submission(context: dict[str, Any] | None = None) -> str | None:
     submission = (load_context() if context is None else context).get("submission")
-    if isinstance(submission, dict) and submission.get("id"):
-        return str(submission["id"])
-    if isinstance(submission, str):
-        return submission
-    return None
+    submission_id = submission.get("id") if isinstance(submission, dict) else submission
+    if isinstance(submission_id, str):
+        return submission_id.strip() or None
+    return str(submission_id) if type(submission_id) is int else None
 
 
 def set_contest(contest: dict[str, Any]) -> dict[str, Any]:
@@ -400,6 +415,8 @@ def clear_cache(kind: str = "all") -> None:
         raise ValueError(f"unknown cache bucket: {kind}")
 
     def clear(context: dict[str, Any]) -> None:
+        if kind in {"all", "submissions"}:
+            context.pop("submission_cache_owners", None)
         cache = context.get("cache")
         if not isinstance(cache, dict):
             return
@@ -407,6 +424,8 @@ def clear_cache(kind: str = "all") -> None:
             cache.clear()
         else:
             cache.pop(kind, None)
+            if kind == "tasks":
+                cache.pop("task_files", None)
 
     mutate_context(clear)
 

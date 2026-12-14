@@ -35,8 +35,10 @@ class _Response:
     def __exit__(self, *args: object) -> None:
         return None
 
-    def read(self) -> bytes:
-        return self._body
+    def read(self, size: int = -1) -> bytes:
+        result = self._body if size < 0 else self._body[:size]
+        self._body = self._body[len(result):]
+        return result
 
 
 class TransportTests(unittest.TestCase):
@@ -157,6 +159,31 @@ class TransportTests(unittest.TestCase):
                 )
         self.assertEqual(open_url.call_count, 1)
 
+    def test_mutation_redirect_never_sends_a_second_request(self) -> None:
+        for status in api.REDIRECT_CODES:
+            with (
+                self.subTest(status=status),
+                patch.object(
+                    api, "_open_once",
+                    return_value=_Response(status, b"", {"Location": "/submit/"}),
+                ) as open_url,
+                self.assertRaises(api.RedirectError),
+            ):
+                api.request(
+                    "/submit", method="POST", data=b"submission",
+                    bearer="secret", base_url="https://judge.invalid",
+                )
+            open_url.assert_called_once()
+
+    def test_mutation_transport_failure_never_replays_request(self) -> None:
+        with patch.object(api, "_open_once", side_effect=TimeoutError) as open_url:
+            status, _, _ = api.request(
+                "/submit", method="POST", data=b"submission",
+                bearer="secret", base_url="https://judge.invalid",
+            )
+        self.assertEqual(status, 0)
+        open_url.assert_called_once()
+
     def test_api_client_keeps_api_and_site_roots_separate(self) -> None:
         client = api.APIClient(
             "https://proxy.invalid/api", ("clearance", "session"), "bearer"
@@ -171,10 +198,16 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(api_call.kwargs["cookies"], ("clearance", "session"))
             self.assertEqual(api_call.kwargs["bearer"], "bearer")
 
-            client.site_text("/competitions.data")
+            with self.assertRaisesRegex(api.RedirectError, "different Judge API"):
+                client.site_text("/competitions.data")
+            transport.assert_called_once()
+
+            public = api.APIClient(config.DEFAULT_API_BASE_URL, ("clearance", "session"))
+            public.site_text("/competitions.data")
             site_call = transport.call_args
             self.assertEqual(site_call.args, ("/competitions.data",))
             self.assertEqual(site_call.kwargs["base_url"], config.BASE_URL)
+            self.assertEqual(site_call.kwargs["cookies"], ("clearance", "session"))
 
 
 class PayloadTests(unittest.TestCase):
@@ -210,6 +243,11 @@ class PayloadTests(unittest.TestCase):
 
 
 class AuthenticationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        runtime = patch.object(config, "_runtime", config.RuntimeConfig(config.DEFAULT_API_BASE_URL, False))
+        runtime.start()
+        self.addCleanup(runtime.stop)
+
     def test_malformed_credential_fields_do_not_raise(self) -> None:
         self.assertEqual(
             api.get_auth({"access_token": "abc", "cookies": None}),
@@ -225,7 +263,7 @@ class AuthenticationTests(unittest.TestCase):
         with patch.object(
             api,
             "api_request_text",
-            return_value=(200, json.dumps(payload), {"x-set-username": "canonical"}),
+            return_value=(200, json.dumps(payload), {"X-Username": "canonical"}),
         ) as request:
             result = api.do_login("input-user", "secret")
 
@@ -241,7 +279,70 @@ class AuthenticationTests(unittest.TestCase):
         )
         form = urllib.parse.parse_qs(call["data"].decode())
         self.assertEqual(form["username"], ["input-user"])
-        self.assertEqual(form["password"], [api.hash_password("secret")])
+        expected_hash = base64.b64encode(bytes.fromhex(
+            "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
+        )).decode()
+        self.assertEqual(form["password"], [expected_hash])
+
+    def test_login_saves_canonical_endpoint_identity_and_snake_case_tokens(self) -> None:
+        url = "HTTPS://JUDGE.EXAMPLE:443/instance/"
+        with (
+            patch.object(config, "_runtime", config.RuntimeConfig(url, False)),
+            patch.object(api, "api_request_text", return_value=(
+                200, '{"access_token":"a","refresh_token":"r"}',
+                {"X-Set-Username": "canonical", "X-User-Roles": "contestant"},
+            )),
+            patch.object(api, "save_state") as save,
+            patch.object(api, "load_state", side_effect=lambda: save.call_args.args[0]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(api.cmd_login("submitted", "secret"), 0)
+
+        stored = save.call_args.args[0]
+        self.assertEqual(stored["api_base_url"], "https://judge.example/instance")
+        self.assertEqual(stored["username"], "canonical")
+        self.assertEqual(stored["role"], "contestant")
+        self.assertEqual(stored["access_token"], "a")
+        self.assertEqual(stored["refresh_token"], "r")
+
+    def test_scoped_login_never_sends_access_or_refresh_to_a_different_api(self) -> None:
+        state = {
+            "api_base_url": "https://judge.example/instance",
+            "access_token": "a", "refresh_token": "r",
+        }
+        for url in (
+            "https://elsewhere.example/instance",
+            "https://judge.example/other",
+            "http://judge.example/instance",
+            "https://user:pass@judge.example/instance",
+        ):
+            with (
+                self.subTest(url=url),
+                patch.object(config, "_runtime", config.RuntimeConfig(url, False)),
+                patch.object(api, "api_request_text") as request,
+            ):
+                self.assertIsNone(api.get_auth(state))
+                self.assertIsNone(api.ensure_fresh_state(state))
+            request.assert_not_called()
+
+    def test_login_rejects_invalid_endpoint_without_sending_password(self) -> None:
+        with (
+            patch.object(config, "_runtime", config.RuntimeConfig(
+                "https://judge.example/instance?token=wrong", False,
+            )),
+            patch.object(api, "api_request_text") as request,
+        ):
+            result = api.do_login("user", "secret")
+        self.assertFalse(result["success"])
+        request.assert_not_called()
+
+    def test_login_does_not_echo_password_digest_from_server(self) -> None:
+        digest = api.hash_password("secret")
+        with patch.object(api, "api_request_text", return_value=(
+            400, json.dumps({"message": f"rejected: {digest}"}), {},
+        )):
+            result = api.do_login("user", "secret")
+        self.assertEqual(result["error"], "rejected: [redacted]")
 
     def test_login_failure_uses_server_message(self) -> None:
         with patch.object(
@@ -260,21 +361,27 @@ class AuthenticationTests(unittest.TestCase):
             "refreshToken": "new-refresh",
             "role": "contestant",
         }
-        saved_state = {"access_token": "new-access", "username": "alice"}
         with (
+            patch.object(config, "_runtime", config.RuntimeConfig("https://judge.example/api", False)),
             patch.object(
                 api,
                 "api_request_text",
                 return_value=(200, json.dumps(refreshed_payload), {}),
             ) as request,
-            patch.object(api, "save_token_state") as save,
-            patch.object(api, "load_state", return_value=saved_state),
+            patch.object(api, "save_state") as save,
+            patch.object(api, "load_state", side_effect=lambda: save.call_args.args[0]),
         ):
-            result = api.refresh_saved_tokens(
-                {"refresh_token": "old-refresh", "username": "alice"}
-            )
+            result = api.ensure_fresh_state({
+                "access_token": "jwt.eyJleHAiOjF9.sig",
+                "refresh_token": "old-refresh",
+                "username": "alice",
+                "api_base_url": "HTTPS://JUDGE.EXAMPLE:443/api/",
+            })
 
-        self.assertIs(result, saved_state)
+        self.assertEqual(result["access_token"], "new-access")
+        self.assertEqual(result["refresh_token"], "new-refresh")
+        self.assertEqual(result["username"], "alice")
+        self.assertEqual(result["api_base_url"], "https://judge.example/api")
         call = request.call_args.kwargs
         self.assertEqual(call["path"], "/auth/refreshToken")
         self.assertEqual(call["method"], "POST")
@@ -282,10 +389,28 @@ class AuthenticationTests(unittest.TestCase):
             urllib.parse.parse_qs(call["data"].decode()),
             {"refreshToken": ["old-refresh"]},
         )
-        normalized, username = save.call_args.args
-        self.assertEqual(normalized["access_token"], "new-access")
-        self.assertEqual(normalized["refresh_token"], "new-refresh")
-        self.assertEqual(username, "alice")
+        request.assert_called_once()
+
+    def test_refresh_refusal_malformed_and_foreign_identity_do_not_overwrite_state(self) -> None:
+        state = {
+            "api_base_url": config.DEFAULT_API_BASE_URL, "username": "alice",
+            "access_token": "old-access", "refresh_token": "old-refresh",
+        }
+        for status, body, headers in (
+            (403, '{"message":"restriction"}', {}),
+            (200, '{"refreshToken":"replacement-without-access"}', {}),
+            (200, '{"accessToken":true}', {}),
+            (200, '{"accessToken":"jwt.eyJleHAiOjF9.sig"}', {}),
+            (200, '{"accessToken":"new","refreshToken":"replacement"}', {"X-Username": "bob"}),
+        ):
+            with (
+                self.subTest(status=status, body=body, headers=headers),
+                patch.object(api, "api_request_text", return_value=(status, body, headers)) as request,
+                patch.object(api, "save_token_state") as save,
+            ):
+                self.assertIsNone(api.refresh_saved_tokens(state))
+            request.assert_called_once()
+            save.assert_not_called()
 
     def test_refresh_reads_legacy_session_cookie(self) -> None:
         session = urllib.parse.quote(

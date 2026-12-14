@@ -6,6 +6,7 @@ import base64
 from dataclasses import dataclass
 import getpass
 import hashlib
+import ipaddress
 import json
 import time
 import urllib.error as urllib_error
@@ -49,9 +50,26 @@ class _NoRedirectHandler(urllib_request.HTTPRedirectHandler):
 
 
 _NO_REDIRECT_OPENER = urllib_request.build_opener(_NoRedirectHandler())
+_LOOPBACK_OPENER = urllib_request.build_opener(
+    urllib_request.ProxyHandler({}), _NoRedirectHandler()
+)
+
+
+def is_loopback_host(hostname: str | None) -> bool:
+    if hostname == "localhost":
+        return True
+    if hostname is None:
+        return False
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
 
 
 def _open_once(req: urllib_request.Request, timeout: int) -> Any:
+    # Plaintext credentials for local Play must not pass through HTTP_PROXY.
+    if req.type == "http" and is_loopback_host(urllib.parse.urlsplit(req.full_url).hostname):
+        return _LOOPBACK_OPENER.open(req, timeout=timeout)
     return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
 
 
@@ -61,6 +79,54 @@ def _origin(url: str) -> tuple[str, str, int | None]:
     if port is None:
         port = 443 if parsed.scheme.casefold() == "https" else 80
     return parsed.scheme.casefold(), (parsed.hostname or "").casefold(), port
+
+
+def normalized_api_base(url: str) -> str | None:
+    """Return a credential scope without changing the configured request URL."""
+    try:
+        # Even empty query/fragment delimiters change how endpoint paths append.
+        if (
+            "?" in url or "#" in url or "\\" in url
+            or any(c.isspace() or ord(c) < 32 for c in url)
+        ):
+            return None
+        parsed = urllib.parse.urlsplit(url)
+        scheme, hostname, port = _origin(url)
+        if scheme not in {"https", "http"} or not hostname or parsed.username is not None:
+            return None
+    except ValueError:
+        return None
+
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    default_port = 443 if scheme == "https" else 80
+    authority = host if port == default_port else f"{host}:{port}"
+    return f"{scheme}://{authority}{parsed.path.rstrip('/')}"
+
+
+def allows_public_fallback(status: int) -> bool:
+    runtime = config.runtime()
+    return (
+        status in {404, 405}
+        and not runtime.submission_proxy
+        and runtime.api_source != "PROXY_URL"
+        and normalized_api_base(runtime.api_base_url) == config.DEFAULT_API_BASE_URL
+    )
+
+
+def header_value(headers: dict[str, str], name: str) -> str | None:
+    name = name.casefold()
+    return next(
+        (value for key, value in headers.items() if key.casefold() == name), None
+    )
+
+
+def _auth_scope_matches(state: dict[str, Any], api_base: str | None) -> bool:
+    if api_base is None:
+        return False
+    if "api_base_url" not in state:
+        return True
+    saved_base = state["api_base_url"]
+    return isinstance(saved_base, str) and normalized_api_base(saved_base) == api_base
 
 
 def _normalized_path(url: str) -> str:
@@ -118,6 +184,10 @@ class APIClient:
         return status, body.decode("utf-8", errors="replace"), headers
 
     def site_request(self, path: str, **kwargs: Any) -> tuple[int, bytes, dict[str, str]]:
+        if (self.bearer or any(self.cookies or ())) and (
+            normalized_api_base(self.api_base_url) != config.DEFAULT_API_BASE_URL
+        ):
+            raise RedirectError("Refused to send credentials from a different Judge API to the public site.")
         return request(
             path,
             cookies=self.cookies,
@@ -138,8 +208,8 @@ def decode_session(session_cookie: str) -> dict[str, Any] | None:
         return None
 
 def encode_session(state: dict[str, Any]) -> str | None:
-    access_token = state.get("access_token") or state.get("accessToken") or ""
-    refresh_token = state.get("refresh_token") or state.get("refreshToken") or ""
+    access_token = _token_value(state, "access_token", "accessToken")
+    refresh_token = _token_value(state, "refresh_token", "refreshToken")
     if not access_token or not refresh_token:
         return None
     payload = {
@@ -151,26 +221,30 @@ def encode_session(state: dict[str, Any]) -> str | None:
     encoded = base64.b64encode(json.dumps(payload, separators=(",", ":")).encode())
     return urllib.parse.quote(encoded.decode())
 
+def _token_value(value: dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        token = value.get(key)
+        if isinstance(token, str) and token.strip():
+            return token
+    return ""
+
+
 def get_auth(state: dict[str, Any]) -> tuple[str | None, str | None, str] | None:
+    if not _auth_scope_matches(state, normalized_api_base(config.runtime().api_base_url)):
+        return None
     cf = session = None
-    access_token = state.get("access_token") or state.get("accessToken") or ""
-    if not isinstance(access_token, str):
-        access_token = ""
+    access_token = _token_value(state, "access_token", "accessToken")
     cookies = state.get("cookies", [])
     for cookie in cookies if isinstance(cookies, list) else []:
-        if not isinstance(cookie, dict):
+        if not isinstance(cookie, dict) or not isinstance(cookie.get("value"), str):
             continue
         if cookie.get("name") == "cf_clearance":
-            cf = cookie.get("value")
+            cf = cookie["value"]
         elif cookie.get("name") == "Cookie":
-            session = cookie.get("value")
+            session = cookie["value"]
     if session:
-        decoded = decode_session(session)
-        if decoded:
-            decoded_access_token = decoded.get("accessToken", "")
-            access_token = (
-                decoded_access_token if isinstance(decoded_access_token, str) else ""
-            )
+        decoded = decode_session(session) or {}
+        access_token = _token_value(decoded, "access_token", "accessToken") or access_token
     else:
         session = encode_session(state)
     if not access_token:
@@ -188,6 +262,10 @@ def request(
     data: bytes | None = None,
     timeout: int = 30,
     base_url: str = BASE_URL,
+    output: Any = None,
+    text_only: bool = False,
+    follow_redirects: bool = True,
+    response_cookies: list[str] | None = None,
 ) -> tuple[int, bytes, dict[str, str]]:
     url = f"{base_url.rstrip('/')}{path}"
     if params:
@@ -212,54 +290,73 @@ def request(
         req_headers.update(headers)
 
     current_url = url
-    current_method = method
-    current_data = data
     for redirect_count in range(MAX_REDIRECTS + 1):
         req = urllib_request.Request(
             current_url,
             headers=req_headers,
-            data=current_data,
-            method=current_method,
+            data=data,
+            method=method,
         )
         try:
             with _open_once(req, timeout) as resp:
                 status = resp.status
-                body = resp.read()
-                response_headers = dict(resp.headers.items())
+                raw_headers = resp.headers
+                response_headers = dict(raw_headers.items())
+                from .transfers import receive
+                body = receive(resp, status, raw_headers, output, text_only=text_only)
         except urllib_error.HTTPError as exc:
             try:
-                body = exc.read()
+                with exc:
+                    body = exc.read(65536)
             except Exception:
                 body = b""
             status = exc.code
-            response_headers = (
-                dict(exc.headers.items()) if exc.headers is not None else {}
-            )
+            raw_headers = exc.headers
+            response_headers = dict(raw_headers.items()) if raw_headers is not None else {}
         except RedirectError:
             raise
         except Exception as exc:
             return 0, str(exc).encode("utf-8", errors="replace"), {}
 
-        location = next(
-            (
-                value
-                for key, value in response_headers.items()
-                if key.casefold() == "location"
-            ),
-            None,
-        )
-        if status not in REDIRECT_CODES or not location:
-            if status == 401 and (bearer or cookies):
+        location = header_value(response_headers, "location")
+        if status in REDIRECT_CODES and hasattr(raw_headers, "get_all"):
+            if len(raw_headers.get_all("Location", ())) > 1:
+                raise RedirectError("Refused an ambiguous redirect location.")
+        if not follow_redirects or status not in REDIRECT_CODES or not location:
+            if status == 401 and (
+                req.has_header("Authorization") or req.has_header("Cookie")
+            ):
                 raise AuthenticationRequired(
                     "Authentication required; sign in again and retry."
                 )
+            if response_cookies is not None and raw_headers is not None:
+                if hasattr(raw_headers, "get_all"):
+                    response_cookies.extend(raw_headers.get_all("Set-Cookie", ()))
+                else:
+                    response_cookies.extend(
+                        value
+                        for key, value in raw_headers.items()
+                        if key.casefold() == "set-cookie"
+                    )
             return status, body, response_headers
         if redirect_count == MAX_REDIRECTS:
             raise RedirectError(
                 f"Too many redirects while requesting {urllib.parse.urlsplit(url).path}"
             )
 
-        target = urllib.parse.urljoin(current_url, location)
+        try:
+            target = urllib.parse.urljoin(current_url, location)
+            parsed_target = urllib.parse.urlsplit(target)
+            origin = _origin(current_url)
+            target_origin = _origin(target)
+        except ValueError as exc:
+            raise RedirectError("Refused to follow an invalid redirect URL.") from exc
+        if (
+            target_origin[0] not in {"https", "http"}
+            or not target_origin[1]
+            or parsed_target.username is not None
+        ):
+            raise RedirectError("Refused to follow an invalid redirect URL.")
         if _is_auth_path(target) and _normalized_path(target) != _normalized_path(
             current_url
         ):
@@ -267,26 +364,17 @@ def request(
                 "Authentication required; sign in again and retry."
             )
 
-        if _origin(target) != _origin(current_url):
-            credential_bearing = bool(
-                current_data
-                or req.get_header("Authorization")
-                or req.get_header("Cookie")
+        if method.upper() not in {"GET", "HEAD"} or data is not None:
+            raise RedirectError("Refused to redirect a request with a body or mutation.")
+        if target_origin != origin and (
+            req.has_header("Authorization") or req.has_header("Cookie")
+        ):
+            raise RedirectError(
+                "Refused to send credentials across origins "
+                f"({origin[1]} -> {target_origin[1]})."
             )
-            if credential_bearing:
-                raise RedirectError(
-                    "Refused to send credentials across origins "
-                    f"({_origin(current_url)[1]} -> {_origin(target)[1]})."
-                )
-            req_headers.pop("Authorization", None)
-            req_headers.pop("Cookie", None)
 
         current_url = target
-        if status == 303 or (
-            status in {301, 302} and current_method.casefold() == "post"
-        ):
-            current_method = "GET"
-            current_data = None
 
     raise AssertionError("redirect loop exhausted")
 
@@ -395,8 +483,11 @@ def int_payload(data: Any, *keys: str, default: int = 1) -> int:
         value = data.get(key)
         if isinstance(value, int):
             return value
-        if isinstance(value, str) and value.isdigit():
-            return int(value)
+        if isinstance(value, str) and value.isdecimal():
+            try:
+                return int(value)
+            except ValueError:
+                continue
     nested = data.get("data")
     if isinstance(nested, dict):
         return int_payload(nested, *keys, default=default)
@@ -410,7 +501,8 @@ def decode_jwt_payload(token: str) -> dict[str, Any] | None:
     try:
         payload = token.split(".")[1]
         payload += "=" * (-len(payload) % 4)
-        return json.loads(base64.urlsafe_b64decode(payload))
+        parsed = json.loads(base64.urlsafe_b64decode(payload))
+        return parsed if isinstance(parsed, dict) else None
     except Exception:
         return None
 
@@ -424,8 +516,8 @@ def token_is_expired(token: str, buffer_seconds: int = 60) -> bool:
 def normalize_tokens(
     tokens: dict[str, Any], username: str | None = None
 ) -> dict[str, Any]:
-    access_token = tokens.get("access_token") or tokens.get("accessToken") or ""
-    refresh_token = tokens.get("refresh_token") or tokens.get("refreshToken") or ""
+    access_token = _token_value(tokens, "access_token", "accessToken")
+    refresh_token = _token_value(tokens, "refresh_token", "refreshToken")
     access_payload = decode_jwt_payload(access_token) or {}
     refresh_payload = decode_jwt_payload(refresh_token) or {}
     return {
@@ -433,17 +525,27 @@ def normalize_tokens(
         "refresh_token": refresh_token,
         "access_token_exp": access_payload.get("exp"),
         "refresh_token_exp": refresh_payload.get("exp"),
-        "username": tokens.get("username")
-        or username
-        or access_payload.get("username")
-        or "",
+        "username": username
+        or _token_value(tokens, "username")
+        or _token_value(access_payload, "username"),
         "role": tokens.get("role") or access_payload.get("role"),
     }
 
-def save_token_state(tokens: dict[str, Any], username: str | None = None) -> None:
+def save_token_state(
+    tokens: dict[str, Any], username: str | None = None, *, api_base_url: str | None = None
+) -> None:
+    scope = normalized_api_base(api_base_url or config.runtime().api_base_url)
+    if scope is None:
+        raise ValueError("Invalid Judge API base URL")
     state = normalize_tokens(tokens, username)
+    state["api_base_url"] = scope
     state["timestamp"] = time.time()
+    from .cloud import clear_session_for_other_account
+
+    clear_session_for_other_account(state["username"], state["access_token"])
     save_state(state)
+    if scope != config.DEFAULT_API_BASE_URL:
+        return
     try:
         from .play_manager_lifecycle import (
             load_manager_config,
@@ -457,34 +559,86 @@ def save_token_state(tokens: dict[str, Any], username: str | None = None) -> Non
         # Its dashboard reports that synchronization is required.
         pass
 
+def _response_username(headers: dict[str, str]) -> str | None:
+    return header_value(headers, "x-username") or header_value(headers, "x-set-username")
+
+
+def _auth_form_headers() -> dict[str, str]:
+    from .cloud import relay_origin
+
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    origin = relay_origin(config.runtime().api_base_url)
+    if origin is not None:
+        headers["Origin"] = origin
+    return headers
+
+
 def refresh_saved_tokens(state: dict[str, Any]) -> dict[str, Any] | None:
-    refresh_token = state.get("refresh_token") or state.get("refreshToken")
+    scope = normalized_api_base(config.runtime().api_base_url)
+    if not _auth_scope_matches(state, scope):
+        return None
+    refresh_token = _token_value(state, "refresh_token", "refreshToken")
     if not refresh_token:
         cookies = state.get("cookies", [])
         for cookie in cookies if isinstance(cookies, list) else []:
-            if not isinstance(cookie, dict):
-                continue
-            if cookie.get("name") == "Cookie":
+            if isinstance(cookie, dict) and cookie.get("name") == "Cookie":
                 decoded = decode_session(cookie.get("value", "")) or {}
-                refresh_token = decoded.get("refreshToken")
+                refresh_token = _token_value(decoded, "refresh_token", "refreshToken")
                 break
-    if not refresh_token:
+    if not refresh_token or token_is_expired(refresh_token, buffer_seconds=0):
         return None
     form_data = urllib.parse.urlencode({"refreshToken": refresh_token}).encode("utf-8")
-    status, body, _ = api_request_text(
-        path="/auth/refreshToken",
-        method="POST",
-        data=form_data,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        timeout=20,
-    )
+    try:
+        status, body, headers = api_request_text(
+            path="/auth/refreshToken",
+            method="POST",
+            data=form_data,
+            headers=_auth_form_headers(),
+            timeout=20,
+        )
+    except RedirectError:
+        return None
     if status != 200:
         return None
     parsed = body_json(body)
     if not isinstance(parsed, dict):
         return None
-    refreshed = normalize_tokens(parsed, state.get("username"))
-    save_token_state(refreshed, refreshed.get("username"))
+    access_token = _token_value(parsed, "access_token", "accessToken")
+    if not access_token:
+        return None
+
+    new_payload = decode_jwt_payload(access_token) or {}
+    exp = new_payload.get("exp")
+    if isinstance(exp, (int, float)) and exp <= time.time():
+        return None
+    old_user = _token_value(state, "username")
+    new_user = (
+        _response_username(headers)
+        or _token_value(parsed, "username")
+        or _token_value(new_payload, "username")
+    )
+    if (
+        "api_base_url" in state and old_user and new_user
+        and old_user.casefold() != new_user.casefold()
+    ):
+        return None
+    auth = get_auth(state)
+    old_payload = (decode_jwt_payload(auth[2]) or {}) if auth else {}
+    old_subject, new_subject = old_payload.get("sub"), new_payload.get("sub")
+    if old_subject is not None and new_subject is not None and old_subject != new_subject:
+        return None
+
+    if not _token_value(parsed, "refresh_token", "refreshToken"):
+        if "refreshToken" in parsed or "refresh_token" in parsed:
+            return None
+        parsed["refresh_token"] = refresh_token
+    parsed["role"] = (
+        header_value(headers, "x-user-roles")
+        or parsed.get("role")
+        or new_payload.get("role")
+        or state.get("role")
+    )
+    save_token_state(parsed, new_user or old_user, api_base_url=scope)
     return load_state()
 
 def ensure_fresh_state(state: dict[str, Any]) -> dict[str, Any] | None:
@@ -498,14 +652,20 @@ def hash_password(password: str) -> str:
     return base64.b64encode(hashlib.sha256(password.encode()).digest()).decode()
 
 def do_login(username: str, password: str) -> dict[str, Any]:
+    if normalized_api_base(config.runtime().api_base_url) is None:
+        return {
+            "success": False, "tokens": None, "http_code": 0,
+            "error": "Invalid Judge API base URL",
+        }
+    hashed_password = hash_password(password)
     form_data = urllib.parse.urlencode(
-        {"username": username, "password": hash_password(password)}
+        {"username": username, "password": hashed_password}
     ).encode("utf-8")
     status, body, headers = api_request_text(
         path="/auth/login",
         method="POST",
         data=form_data,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        headers=_auth_form_headers(),
         timeout=20,
     )
 
@@ -517,25 +677,55 @@ def do_login(username: str, password: str) -> dict[str, Any]:
     }
 
     parsed = body_json(body)
-    if (
-        status == 200
-        and isinstance(parsed, dict)
-        and (parsed.get("access_token") or parsed.get("accessToken"))
-    ):
+    if status == 200:
+        access_token = (
+            _token_value(parsed, "access_token", "accessToken")
+            if isinstance(parsed, dict) else ""
+        )
+        if not access_token:
+            result["error"] = "Invalid login response: missing access token"
+            return result
+        roles = header_value(headers, "x-user-roles")
+        if roles:
+            parsed["role"] = roles
         result["success"] = True
         result["tokens"] = parsed
-        result["username"] = headers.get("x-set-username", username)
-        return result
-
-    if isinstance(parsed, dict):
-        result["error"] = (
-            parsed.get("message") or parsed.get("error") or f"HTTP {status}"
+        result["username"] = (
+            _response_username(headers)
+            or _token_value(parsed, "username")
+            or _token_value(decode_jwt_payload(access_token) or {}, "username")
+            or username
         )
+        return result
+    if isinstance(parsed, dict):
+        error = parsed.get("message") or parsed.get("error") or f"HTTP {status}"
     else:
-        result["error"] = f"HTTP {status}: {error_preview(body)}"
+        error = f"HTTP {status}: {error_preview(body)}"
+    result["error"] = str(error).replace(hashed_password, "[redacted]").replace(
+        urllib.parse.quote_plus(hashed_password), "[redacted]"
+    )
     return result
 
-def cmd_login(username: str | None, password: str | None) -> int:
+def cmd_login(
+    username: str | None, password: str | None, *, jupyter_url: str | None = None
+) -> int:
+    from . import cloud
+
+    pair = None
+    if jupyter_url is not None:
+        runtime = config.runtime()
+        if not runtime.submission_proxy or runtime.api_source == "default":
+            print(
+                "Login failed: --jupyter-url requires an explicit submission proxy. "
+                "Set PROXY_URL or pass --api-url PROXY --submission-proxy."
+            )
+            return 1
+        try:
+            pair = cloud.validate_pair(jupyter_url, runtime.api_base_url)
+        except cloud.CloudSessionRequired as exc:
+            print(f"Login failed: {exc}")
+            return 1
+
     if not username:
         username = input("Username: ").strip()
         if not username:
@@ -555,8 +745,24 @@ def cmd_login(username: str | None, password: str | None) -> int:
         return 1
 
     if result["success"] and result.get("tokens"):
-        save_token_state(result["tokens"], result.get("username"))
-        state = load_state() or {}
+        tokens = result["tokens"]
+        canonical_username = result.get("username")
+        try:
+            if pair is not None:
+                cloud.sign_in(
+                    pair,
+                    canonical_username or username,
+                    password,
+                    _token_value(tokens, "access_token", "accessToken"),
+                )
+            save_token_state(tokens, canonical_username)
+            state = load_state() or {}
+        except (cloud.CloudSessionRequired, CredentialsError) as exc:
+            print(f"Login failed: {exc}")
+            return 1
+        except OSError:
+            print("Login failed: Could not write saved Judge credentials.")
+            return 1
         print(f"Login OK | user={state.get('username')} | role={state.get('role')}")
         return 0
 
@@ -575,6 +781,9 @@ def require_auth() -> tuple[dict[str, Any], tuple[str, str], str] | None:
         return None
     if not state:
         print("Not logged in. Run: naij login")
+        return None
+    if not _auth_scope_matches(state, normalized_api_base(config.runtime().api_base_url)):
+        print("Saved login belongs to a different API. Run: naij login")
         return None
     state = ensure_fresh_state(state)
     if not state:

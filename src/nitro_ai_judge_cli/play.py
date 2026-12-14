@@ -5,11 +5,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sys
 import webbrowser
+from collections.abc import Sequence
 from typing import Any
 
-from .play_manager_client import ManagerClient, ManagerConnectionError
+from .play_manager_client import (
+    ACTIVE_OPERATION_STATUSES,
+    OPERATION_STATUSES,
+    ManagerClient,
+    ManagerConnectionError,
+)
 from .play_manager_lifecycle import (
     install_manager,
     load_manager_config,
@@ -22,6 +29,7 @@ from .play_manager_lifecycle import (
     verify_manager_info,
 )
 from .play_protocol import (
+    ACTION_NAMES,
     DEFAULT_MANAGER_BIND,
     DEFAULT_MANAGER_IMAGE,
     DEFAULT_MANAGER_PORT,
@@ -52,6 +60,9 @@ PLAY_ACTIONS = {
     "delete-image",
     "delete-workspace",
     "logs",
+    "ls",
+    "operations",
+    "operation",
     "ps",
     "status",
     "cancel",
@@ -68,7 +79,7 @@ class OperationWaitInterrupted(Exception):
     pass
 
 
-def parse_competition_ref(parts: list[str]) -> tuple[str, str]:
+def parse_competition_ref(parts: Sequence[str]) -> tuple[str, str]:
     if len(parts) == 1 and parts[0].count("/") == 1:
         org, competition = parts[0].split("/", 1)
     elif len(parts) == 2:
@@ -142,24 +153,25 @@ def _migrate_manager_if_needed() -> bool:
     return True
 
 
+def _configured_client() -> ManagerClient:
+    client = ManagerClient.from_state()
+    verify_manager_info(client.info())
+    return client
+
+
 def _client(*, yes: bool = False, interactive: bool = True) -> ManagerClient:
     _migrate_manager_if_needed()
     try:
-        client = ManagerClient.from_state()
-        info = client.info()
-        verify_manager_info(info)
-        return client
-    except (ManagerConnectionError, WireError, RuntimeError) as exc:
-        if yes:
-            _install_or_repair_manager()
-            return ManagerClient.from_state()
-        if interactive and sys.stdin.isatty() and sys.stdout.isatty():
+        return _configured_client()
+    except RuntimeError as exc:
+        if not yes and interactive and sys.stdin.isatty() and sys.stdout.isatty():
             answer = input(
                 f"Play manager is unavailable ({exc}). Install or repair it now? [y/N] "
             ).strip().lower()
-            if answer == "y":
-                _install_or_repair_manager()
-                return ManagerClient.from_state()
+            yes = answer == "y"
+        if yes:
+            _install_or_repair_manager()
+            return _configured_client()
         raise ManagerConnectionError(
             f"{exc}\nRun: naij play manager install --yes"
         ) from exc
@@ -180,11 +192,20 @@ def perform_play_action(
     quiet: bool = False,
     yes: bool = False,
     timeout: float | None = 600,
+    detach: bool = False,
     **options: Any,
 ) -> dict[str, Any]:
     client = client or _client(yes=yes)
     accepted = client.action(org, competition, action, **options)
-    operation_id = str(accepted["operation_id"])
+    operation_id = accepted["operation_id"]
+    if detach:
+        if not quiet:
+            command = f"naij play operation {shlex.quote(operation_id)}"
+            print(f"Operation accepted for {org}/{competition}: {operation_id}")
+            print(f"Details: {command}")
+            print(f"Wait: {command} --wait")
+            print(f"Cancel: {command} --cancel")
+        return {"operation_id": operation_id, "detached": True}
     spinner = None
     progress = None if quiet else _progress
     if not quiet and sys.stdout.isatty():
@@ -248,6 +269,50 @@ def load_play_logs(
     client: ManagerClient | None = None,
 ) -> str:
     return str((client or _client(interactive=False)).logs(org, competition, tail=tail).get("logs") or "")
+
+
+def load_play_ls(*, client: ManagerClient | None = None) -> list[dict[str, Any]]:
+    return (client or _configured_client()).competitions()
+
+
+def format_operations(items: list[dict[str, Any]]) -> str:
+    if not items:
+        return "No Play operations"
+    lines = ["ID  COMPETITION  ACTION  STATUS  STAGE  CREATED  STARTED  FINISHED  DURATION"]
+    for item in items:
+        lines.append(
+            f"{item.get('id', '?')}  {item.get('competition', '?')}  "
+            f"{item.get('action', '?')}  {item.get('status', '?')}  "
+            f"{item.get('stage', '?')}  {item.get('created_at', '?')}  "
+            f"{item.get('started_at', '-')}  {item.get('finished_at', '-')}  {item.get('duration', '-')}s"
+        )
+        if item.get("failure"):
+            lines.append(f"  {item['failure'].get('type')}: {item['failure'].get('message')}")
+    return "\n".join(lines)
+
+
+def format_play_ls(items: list[dict[str, Any]]) -> str:
+    if not items:
+        return "No managed Play environments"
+    lines = ["REFERENCE  IMAGE  WORKSPACE  HEALTH  CONTAINERS  OPERATION"]
+    for item in items:
+        operation = item.get("operation")
+        operation_label = "-"
+        if (
+            isinstance(operation, dict)
+            and operation.get("status") in ACTIVE_OPERATION_STATUSES
+            and operation.get("id")
+        ):
+            operation_label = f"{operation['status']}:{operation['id']}"
+        lines.append(
+            f"{item.get('reference', '?')}  "
+            f"{item.get('image_state', 'unknown')}  "
+            f"{item.get('workspace_state', 'unknown')}  "
+            f"{item.get('service_health', 'unknown')}  "
+            f"{item.get('containers', 0)}  "
+            f"{operation_label}"
+        )
+    return "\n".join(lines)
 
 
 def load_play_ps(
@@ -320,8 +385,13 @@ def cmd_play_stop(
     *,
     quiet: bool = False,
     client: ManagerClient | None = None,
+    detach: bool = False,
 ) -> int:
-    perform_play_action(org, competition, "stop", client=client, quiet=quiet)
+    result = perform_play_action(
+        org, competition, "stop", client=client, quiet=quiet, detach=detach
+    )
+    if result.get("detached"):
+        return 0
     if not quiet:
         print(f"Stopped {org}/{competition}")
     return 0
@@ -367,6 +437,8 @@ def cmd_play_down(
     force: bool = False,
     quiet: bool = False,
     client: ManagerClient | None = None,
+    yes: bool = False,
+    detach: bool = False,
 ) -> int:
     action = "delete-workspace" if volumes else "delete-container"
     options: dict[str, Any] = {}
@@ -382,7 +454,18 @@ def cmd_play_down(
                 print("Aborted.")
                 return 1
             options["confirm_ref"] = reference
-    perform_play_action(org, competition, action, client=client, quiet=quiet, **options)
+    result = perform_play_action(
+        org,
+        competition,
+        action,
+        client=client,
+        quiet=quiet,
+        yes=yes,
+        detach=detach,
+        **options,
+    )
+    if result.get("detached"):
+        return 0
     if not quiet:
         print(
             f"Deleted workspace for {reference}"
@@ -486,10 +569,46 @@ def cmd_play(args: argparse.Namespace) -> int:
     try:
         if args.play_action == "manager":
             return cmd_manager(args)
+        if args.play_action in {"ls", "operations", "operation"}:
+            if args.play_action == "ls":
+                print(format_play_ls(load_play_ls()))
+                return 0
+            client = _configured_client()
+            if args.play_action == "operations":
+                print(format_operations(client.operations(
+                    limit=args.limit,
+                    offset=args.offset,
+                    competition=args.reference,
+                    status=args.status,
+                    action=args.action,
+                )))
+            else:
+                if args.cancel:
+                    operation = client.cancel(args.operation_id)
+                elif args.wait:
+                    operation = client.wait_operation(args.operation_id, timeout=None, progress=_progress)
+                else:
+                    operation = client.operation(args.operation_id)
+                print(format_operations([operation]))
+                print(operation.get("message") or "")
+                if operation.get("error"):
+                    print(operation["error"].get("message") or "Operation failed")
+            return 0
         org, competition = parse_competition_ref(args.competition)
         _legacy_port_guidance(args)
-        action = args.play_action
-        if action == "delete-image" and not args.yes:
+        action = "play" if args.play_action == "up" else args.play_action
+        yes = args.yes
+        detach = getattr(args, "detach", False)
+        if action in {"down", "delete-container", "delete-workspace"}:
+            return cmd_play_down(
+                org,
+                competition,
+                volumes=action == "delete-workspace" or (action == "down" and args.volumes),
+                force=getattr(args, "force", False),
+                yes=yes,
+                detach=detach,
+            )
+        if action == "delete-image" and not yes:
             if not sys.stdin.isatty():
                 raise RuntimeError(
                     "Image deletion requires --yes in non-interactive use"
@@ -502,21 +621,11 @@ def cmd_play(args: argparse.Namespace) -> int:
             if confirmed != "y":
                 print("Aborted.")
                 return 1
-        client = _client(yes=getattr(args, "yes", False))
-        if action == "up":
-            action = "play"
-        elif action == "down":
-            return cmd_play_down(
-                org,
-                competition,
-                volumes=args.volumes,
-                force=args.force,
-                client=client,
-            )
-        elif action == "ps":
+        client = _client(yes=yes)
+        if action == "ps":
             print(load_play_ps(org, competition, client=client))
             return 0
-        elif action == "cancel":
+        if action == "cancel":
             return cmd_play_cancel(org, competition, client=client)
         if action == "logs":
             if args.follow:
@@ -541,18 +650,8 @@ def cmd_play(args: argparse.Namespace) -> int:
                 raise RuntimeError(f"Open {url} manually")
             print(url)
             return 0
-        if action == "delete-container":
-            return cmd_play_down(org, competition, client=client)
-        if action == "delete-workspace":
-            return cmd_play_down(
-                org,
-                competition,
-                volumes=True,
-                force=args.force,
-                client=client,
-            )
         if action == "stop":
-            return cmd_play_stop(org, competition, client=client)
+            return cmd_play_stop(org, competition, client=client, detach=detach)
         options = {
             "pull": getattr(args, "pull", None),
             "gpu": getattr(args, "gpu", None),
@@ -563,14 +662,16 @@ def cmd_play(args: argparse.Namespace) -> int:
             competition,
             action,
             client=client,
-            yes=getattr(args, "yes", False),
             timeout=(
                 None
-                if action in {"pull", "play", "up", "recreate"}
+                if action in {"pull", "play", "recreate"}
                 else getattr(args, "wait_timeout", PLAY_WAIT_TIMEOUT) + 240
             ),
+            detach=detach,
             **options,
         )
+        if result.get("detached"):
+            return 0
         if action in {"play", "recreate"} and getattr(args, "open", False):
             url = client.open_info(org, competition)["jupyter_url"]
             webbrowser.open(str(url))
@@ -625,6 +726,16 @@ def positive_seconds(value: str) -> int:
     return seconds
 
 
+def _history_bound(value: str, minimum: int, maximum: int) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be an integer") from None
+    if not minimum <= number <= maximum:
+        raise argparse.ArgumentTypeError(f"must be between {minimum} and {maximum}")
+    return number
+
+
 def _competition_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("competition", nargs="*", help="[<org>/<comp> | <org> <comp>]")
     parser.add_argument(
@@ -641,7 +752,9 @@ def _runtime_options(parser: argparse.ArgumentParser) -> None:
     parser.set_defaults(gpu=None)
     parser.add_argument("--pull", choices=("always", "missing", "never"), default="missing")
     parser.add_argument("--wait-timeout", type=positive_seconds, default=PLAY_WAIT_TIMEOUT)
-    parser.add_argument("--open", action="store_true", help="Open Jupyter after the operation")
+    completion = parser.add_mutually_exclusive_group()
+    completion.add_argument("--open", action="store_true", help="Open Jupyter after the operation")
+    completion.add_argument("--detach", action="store_true", help="Queue the operation without waiting")
     parser.add_argument("--port", type=play_port, help=argparse.SUPPRESS)
     parser.add_argument("--proxy-port", type=play_port, help=argparse.SUPPRESS)
     parser.add_argument("--bind", help=argparse.SUPPRESS)
@@ -659,6 +772,7 @@ def populate_play_actions(actions: argparse._SubParsersAction) -> None:
     pull = actions.add_parser("pull", help="Pull competition images")
     _competition_argument(pull)
     pull.add_argument("--pull", choices=("always", "missing", "never"), default="always")
+    pull.add_argument("--detach", action="store_true", help="Queue without waiting")
     for name, help_text in (
         ("start", "Start existing competition containers"),
         ("stop", "Stop containers without removing them"),
@@ -672,12 +786,28 @@ def populate_play_actions(actions: argparse._SubParsersAction) -> None:
     ):
         command = actions.add_parser(name, help=help_text)
         _competition_argument(command)
+        if name in {"start", "stop", "restart", "delete-container", "delete-image"}:
+            command.add_argument("--detach", action="store_true", help="Queue without waiting")
+    actions.add_parser("ls", help="List all managed competition environments")
+    operations = actions.add_parser("operations", help="List recent Play operations")
+    operations.add_argument("--limit", type=lambda value: _history_bound(value, 1, 200), default=20)
+    operations.add_argument("--offset", type=lambda value: _history_bound(value, 0, 100000), default=0)
+    operations.add_argument("--competition", dest="reference")
+    operations.add_argument("--action", choices=sorted(ACTION_NAMES))
+    operations.add_argument("--status", choices=OPERATION_STATUSES)
+    operation = actions.add_parser("operation", help="Inspect, wait for, or cancel an exact operation ID")
+    operation.add_argument("operation_id")
+    operation_actions = operation.add_mutually_exclusive_group()
+    operation_actions.add_argument("--wait", action="store_true")
+    operation_actions.add_argument("--cancel", action="store_true")
     down = actions.add_parser("down", help="Deprecated alias for delete-container")
     _competition_argument(down)
+    down.add_argument("--detach", action="store_true", help="Queue without waiting")
     down.add_argument("--volumes", action="store_true", help="Also delete workspace data")
     down.add_argument("--force", action="store_true", help="Skip workspace confirmation")
     delete_workspace = actions.add_parser("delete-workspace", help="Permanently delete workspace data")
     _competition_argument(delete_workspace)
+    delete_workspace.add_argument("--detach", action="store_true", help="Queue without waiting")
     delete_workspace.add_argument("--force", action="store_true", help="Skip typed confirmation")
     logs = actions.add_parser("logs", help="Show redacted competition logs")
     _competition_argument(logs)

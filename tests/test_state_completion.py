@@ -360,7 +360,10 @@ class CompletionTests(unittest.TestCase):
                 },
                 "tasks": {"Acme/Open": [{"id": "TaskOne"}, {"id": 2}]},
                 "submissions": {
-                    "Acme/Open/TaskOne": [{"id": "ABC-123"}, {"id": "def-456"}]
+                    "Acme/Open/TaskOne": [
+                        {"id": "ABC-123", "username": "cached-owner"},
+                        {"id": "def-456", "username": "cached-owner"},
+                    ]
                 },
             },
         }
@@ -480,7 +483,7 @@ class CompletionTests(unittest.TestCase):
 
     def test_tasks_and_submission_slots_advance_one_level_at_a_time(self) -> None:
         context = self.context()
-        self.assertEqual(completion.candidates(["tasks", ""], context), ["--help"])
+        self.assertEqual(completion.candidates(["tasks", ""], context), ["--help", "--json"])
         self.assertEqual(
             completion.candidates(["tasks", "b"], context), ["Beta/Cup"]
         )
@@ -494,6 +497,55 @@ class CompletionTests(unittest.TestCase):
         )
         self.assertIn(
             "--org", completion.candidates(["submission", "ABC-123", ""], context)
+        )
+        self.assertEqual(completion.candidates(["submission", "--mode", "c"], context), ["complete"])
+        self.assertEqual(completion.candidates(["submission", "--mode", "b"], context), [])
+
+    def test_submission_completion_does_not_reuse_another_accounts_canonical_ids(self) -> None:
+        state.save_state({"username": "new-owner"})
+        context = self.context()
+        self.assertEqual(completion.candidates(["submission", "abc"], context), [])
+
+    def test_download_categories_keep_scoped_wire_spelling(self) -> None:
+        context = self.context()
+        context["cache"]["task_files"] = {
+            "Acme/Open/TaskOne": [
+                {"key": "statement"}, {"key": "custom_archive"}, {"key": "Custom-Data"},
+                {"key": "custom-data"}, {"key": "ground_truth"}, {"key": "../unsafe"},
+            ],
+            "Acme/Open/2": [{"key": "Other-Data"}],
+        }
+
+        self.assertEqual(
+            completion.candidates(["download-data", "-c", "custom-"], context),
+            ["Custom-Data", "custom-data"],
+        )
+        self.assertEqual(
+            completion.candidates(
+                ["download-data", "-c", "starter-kit", "-c", "Custom-Data", "-c", ""], context
+            ),
+            ["custom-data", "statement"],
+        )
+        self.assertEqual(
+            completion.candidates(["download-data", "2", "-c", ""], context),
+            ["Other-Data"],
+        )
+        self.assertEqual(
+            completion.candidates(["download-data", "2", "-c", "custom-"], context),
+            [],
+        )
+
+    def test_clearing_tasks_removes_scoped_file_completions(self) -> None:
+        context = self.context()
+        context["cache"]["task_files"] = {"Acme/Open/TaskOne": [{"key": "Custom-Data"}]}
+        state.save_context(context)
+        self.assertEqual(completion.candidates(["download-data", "-c", "custom-"], context), ["Custom-Data"])
+
+        state.clear_cache("tasks")
+
+        self.assertEqual(
+            completion.candidates(["download-data", "-c", "custom-"], state.load_context()),
+            [],
         )
 
     def test_used_options_and_repeatable_categories_are_filtered(self) -> None:
@@ -525,6 +577,9 @@ class CompletionTests(unittest.TestCase):
         self.assertNotIn("--mode", values)
         self.assertEqual(completion.candidates(["login", "--username", ""], context), [])
         self.assertIn("--password-stdin", completion.candidates(["login", ""], context))
+        self.assertIn("--jupyter-url", completion.candidates(["login", ""], context))
+        after_url = completion.candidates(["login", "--jupyter-url", "https://notebook.example", ""], context)
+        self.assertNotIn("--jupyter-url", after_url)
         self.assertEqual(completion.candidates(["lo"], context), ["login", "logout"])
         self.assertEqual(completion.candidates(["--v"], context), ["--version"])
         self.assertNotIn(
@@ -542,7 +597,7 @@ class CompletionTests(unittest.TestCase):
         )
         self.assertEqual(
             completion.candidates(["play", "ps", ""], context),
-            ["--help", "--yes"],
+            ["--help", "--json", "--yes"],
         )
         self.assertEqual(
             completion.candidates(["play", "logs", ""], context),
@@ -574,6 +629,44 @@ class CompletionTests(unittest.TestCase):
         )
         self.assertIn("--bind", install)
         self.assertIn("--tls-cert", install)
+
+    def test_play_completion_mirrors_detach_and_conflicts(self) -> None:
+        context = self.context()
+        for interactive in (False, True):
+            with self.subTest(interactive=interactive):
+                def complete(*words):
+                    return completion.candidates(list(words), context, interactive=interactive)
+
+                for action in (
+                    "play", "up", "recreate", "pull", "start", "stop", "restart", "down",
+                    "delete-container", "delete-image", "delete-workspace",
+                ):
+                    self.assertIn("--detach", complete("play", action, ""))
+                self.assertIn("--detach", complete("play", "acme/open", ""))
+                self.assertIn("--volumes", complete("play", "down", ""))
+                self.assertNotIn("--detach", complete("play", "up", "--open", ""))
+                self.assertNotIn("--open", complete("play", "recreate", "--detach", ""))
+                self.assertNotIn("--open", complete("play", "--detach", ""))
+                self.assertEqual(complete("play", "up", "acme", "o"), ["Open"])
+
+    def test_play_history_completion_has_filters_not_contest_positionals(self) -> None:
+        context = self.context()
+        for interactive in (False, True):
+            with self.subTest(interactive=interactive):
+                def complete(*words):
+                    return completion.candidates(list(words), context, interactive=interactive)
+
+                self.assertEqual(complete("play", "ls", ""), ["--help", "--json"])
+                self.assertEqual(complete("play", "operations", "acme"), [])
+                self.assertEqual(complete("play", "operations", "--competition", "beta/"), ["Beta/Cup"])
+                self.assertEqual(complete("play", "operations", "--status", "run"), ["running"])
+                self.assertEqual(
+                    complete("play", "operations", "--action=delete-w"),
+                    ["--action=delete-workspace"],
+                )
+                self.assertEqual(complete("play", "operation", "acme"), [])
+                self.assertEqual(complete("play", "operation", "op-2", "--wait", ""), ["--help"])
+                self.assertEqual(complete("play", "operation", "--cancel", ""), ["--help"])
 
     def test_completion_with_supplied_context_performs_no_state_or_network_io(self) -> None:
         context = self.context()
@@ -640,7 +733,7 @@ class CompletionTests(unittest.TestCase):
         state.set_task({"id": "forecast"})
 
         def load(*args, **kwargs):
-            item = {"id": f"submission-{kwargs['mode']}"}
+            item = {"id": f"submission-{kwargs['mode']}", "username": "ceo", "_mode": kwargs["mode"]}
             return [item], 1
 
         auth_state, fresh, auth = self.auth_patches()
@@ -658,6 +751,8 @@ class CompletionTests(unittest.TestCase):
             ["partial", "complete"],
         )
         self.assertTrue(all(call.kwargs["author"] == "ceo" for call in loader.call_args_list))
+        rows = state.cached_items("submissions", "ceoai/2026/forecast")
+        self.assertEqual([row["_mode"] for row in rows], ["partial", "complete"])
 
     def test_empty_cache_suppresses_fetch_and_failures_remain_retryable(self) -> None:
         state.save_context({"cache": {"contests": {"all": []}}})

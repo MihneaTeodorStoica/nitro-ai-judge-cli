@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -142,6 +143,19 @@ class CredentialCommandTests(unittest.TestCase):
         self.assertEqual(result, (1, "", ""))
         login.assert_called_once_with("alice", "secret phrase")
 
+    def test_notebook_login_uses_same_stdin_password_once(self) -> None:
+        notebook = "https://notebook.example"
+        with (
+            patch.object(cli.sys, "stdin", io.StringIO("fixture phrase\nignored\n")),
+            patch.object(cli, "cmd_login", return_value=1) as login,
+        ):
+            result = invoke(cli.main, [
+                "--api-url", "https://proxy.example", "--submission-proxy",
+                "login", "--username", "alice", "--password-stdin", "--jupyter-url", notebook,
+            ])
+        self.assertEqual(result, (1, "", ""))
+        login.assert_called_once_with("alice", "fixture phrase", jupyter_url=notebook)
+
     def test_password_stdin_rejects_empty_and_interactive_input(self) -> None:
         with patch.object(cli.sys, "stdin", io.StringIO("secret\n")), patch.object(
             cli, "cmd_login"
@@ -178,6 +192,7 @@ class CredentialCommandTests(unittest.TestCase):
             root = Path(directory)
             state.configure_state_dir(str(root))
             state.save_state({"access_token": "secret"})
+            (root / "cloud-session.json").write_text("fixture", encoding="utf-8")
             state.save_context({"contest": {"org": "o", "comp": "c"}})
             (root / "history").write_text("kept", encoding="utf-8")
             (root / "play-manager").mkdir()
@@ -192,6 +207,7 @@ class CredentialCommandTests(unittest.TestCase):
             self.assertEqual(second[0], 0)
             self.assertIn("Already logged out", second[1])
             self.assertFalse((root / "state.json").exists())
+            self.assertFalse((root / "cloud-session.json").exists())
             self.assertTrue((root / "context.json").exists())
             self.assertEqual((root / "history").read_text(encoding="utf-8"), "kept")
             self.assertTrue((root / "play-manager" / "manager.json").exists())
@@ -238,10 +254,11 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(slash.wait_timeout, 180)
 
         existing = parser.parse_args(
-            ["submission", "submission-id", "--wait", "--wait-timeout", "45"]
+            ["submission", "submission-id", "--wait", "--wait-timeout", "45", "-m", "partial"]
         )
         self.assertTrue(existing.wait)
         self.assertEqual(existing.wait_timeout, 45)
+        self.assertEqual(existing.mode, "partial")
 
     def test_download_and_submission_list_short_flags(self) -> None:
         parser = cli.build_parser()
@@ -507,7 +524,10 @@ class ContextDispatchTests(unittest.TestCase):
         context = {
             "contest": {"org": "o", "comp": "c"},
             "task": {"id": "1"},
-            "submission": {"id": "selected-id"},
+            "submission": {
+                "id": "selected-id", "username": "alice", "_mode": "complete",
+                "partialTaskScore": 10, "completeTaskScore": 90,
+            },
         }
         with patch.object(cli, "require_auth", return_value=auth), patch.object(
             cli, "load_context", return_value=context
@@ -522,6 +542,7 @@ class ContextDispatchTests(unittest.TestCase):
             org="o",
             comp="c",
             task_id="1",
+            mode="complete",
             wait=True,
             wait_timeout=45,
         )
@@ -531,7 +552,7 @@ class ContextDispatchTests(unittest.TestCase):
         submission_context = {
             "contest": {"org": "o", "comp": "c"},
             "task": {"id": "1"},
-            "submission": {"id": "submission-id"},
+            "submission": {"id": "submission-id", "username": "alice", "_mode": "partial"},
         }
         with patch.object(cli, "require_auth", return_value=auth), patch.object(
             cli, "load_context", return_value=submission_context
@@ -618,7 +639,7 @@ class ContextDispatchTests(unittest.TestCase):
                     "cache": {
                         "submissions": {
                             "org/contest/task": [
-                                {"id": "submission-7", "state": "done", "partialTaskScore": 42}
+                                {"id": "submission-7", "username": "alice", "state": "done", "partialTaskScore": 42}
                             ]
                         }
                     },
@@ -639,7 +660,7 @@ class ContextDispatchTests(unittest.TestCase):
         contest = {"organizationSlug": "org", "competitionSlug": "contest"}
         task_context = {
             "contest": contest,
-            "task": {"id": "backend-task", "title": "Detailed", "statement": "Cached statement"},
+            "task": {"id": "backend-task", "title": "Detailed", "statement": "Cached statement", "number": 99},
             "cache": {
                 "tasks": {
                     "org/contest": [
@@ -656,6 +677,17 @@ class ContextDispatchTests(unittest.TestCase):
             self.assertIn("Task number: 2", task[1])
             self.assertIn("ID: backend-task", task[1])
             self.assertIn("Cached statement", task[1])
+            code, output, error = invoke(cli.main, ["show", "--offline", "--json"])
+            self.assertEqual(code, 0, error)
+            detail = json.loads(output)["data"]
+            self.assertEqual((detail["id"], detail["number"], detail["statement"]),
+                             ("backend-task", 2, "Cached statement"))
+
+            incomplete = {**task_context, "task": {"id": "backend-task"}}
+            state.save_context(incomplete)
+            code, output, error = invoke(cli.main, ["show", "--offline", "--json"])
+            self.assertEqual((code, output), (1, ""))
+            self.assertIn("refresh without --offline", error)
 
             submission_context = {
                 **task_context,
@@ -664,7 +696,7 @@ class ContextDispatchTests(unittest.TestCase):
                     **task_context["cache"],
                     "submissions": {
                         "org/contest/backend-task": [
-                            {"id": "submission-7", "state": "done", "partialTaskScore": 42}
+                            {"id": "submission-7", "username": "alice", "state": "done", "partialTaskScore": 42}
                         ]
                     },
                 },
@@ -674,6 +706,50 @@ class ContextDispatchTests(unittest.TestCase):
             self.assertEqual(submission[0], 0)
             self.assertIn("Submission: submission-7", submission[1])
             self.assertIn("Cached verdict", submission[1])
+
+    def test_offline_show_selects_exact_mode_and_does_not_expose_another_account(self) -> None:
+        shared = {"id": "submission-7", "username": "alice", "state": "success", "partialTaskScore": 42}
+        state.save_context({
+            "contest": {"organizationSlug": "org", "competitionSlug": "contest"},
+            "task": {"id": "task"},
+            "submission": {"id": "submission-7", "username": "alice", "_mode": "complete"},
+            "cache": {"submissions": {"org/contest/task": [
+                {**shared, "_mode": "partial"}, {**shared, "_mode": "complete", "completeTaskScore": 84},
+            ]}},
+        })
+        state.save_state({"username": "alice"})
+        with patch.object(cli, "require_auth", side_effect=AssertionError("offline auth")):
+            code, output, _ = invoke(cli.main, ["show", "--offline"])
+            self.assertEqual(code, 0)
+            self.assertIn("submission for alice", output)
+            self.assertIn("Complete Score: 84 / 100", output)
+            code, output, _ = invoke(cli.main, ["show", "--offline", "--json"])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(output)["data"]["mode"], "complete")
+
+            state.save_state({"username": "bob"})
+            code, output, _ = invoke(cli.main, ["ls", "--offline"])
+            self.assertEqual(code, 1)
+            self.assertNotIn("alice", output)
+            code, output, error = invoke(cli.main, ["show", "--offline", "--json"])
+            self.assertEqual((code, output), (1, ""))
+            self.assertNotIn("submission-7", error)
+
+    def test_implicit_submission_is_not_read_or_mutated_after_account_change(self) -> None:
+        state.set_contest({"organizationSlug": "org", "competitionSlug": "contest"})
+        state.set_task("7")
+        state.set_submission({"id": "private-id", "username": "alice", "_mode": "complete"})
+        auth = ({"username": "bob"}, ("", ""), "token")
+        with (
+            patch.object(cli, "require_auth", return_value=auth),
+            patch.object(cli, "cmd_submission", side_effect=AssertionError("stale detail read")),
+            patch.object(cli, "cmd_set_final", side_effect=AssertionError("stale final mutation")),
+        ):
+            for words in (["submission"], ["show"], ["set-final"]):
+                with self.subTest(words=words):
+                    code, output, _ = invoke(cli.main, words)
+                    self.assertEqual(code, 1)
+                    self.assertNotIn("private-id", output)
 
     def test_offline_missing_or_incomplete_cache_has_refresh_guidance(self) -> None:
         state.save_context(

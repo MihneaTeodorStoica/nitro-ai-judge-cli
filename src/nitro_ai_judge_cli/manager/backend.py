@@ -30,6 +30,7 @@ DockerEvent = Callable[[dict[str, Any]], Awaitable[None]]
 LABEL_PREFIX = "org.nitro-ai.naij.play"
 SHARED_NETWORK = "naij-play"
 JUPYTER_CONFIG_DIR = "/etc/naij-jupyter"
+JUPYTER_CONFIG_PATH = f"{JUPYTER_CONFIG_DIR}:/etc/jupyter"
 PULL_PROGRESS_INTERVAL = 1
 # Nitro publishes no designated default; its generic test pair matches a real contest pair.
 V3_0_2_FALLBACK_IMAGES = (
@@ -197,6 +198,15 @@ class DockerBackend:
     @staticmethod
     def image_names(org: str, competition: str) -> tuple[str, str]:
         return (
+            f"nitroai/{org}_{competition}_notebook:latest",
+            f"nitroai/{org}_{competition}_judge-proxy:latest",
+        )
+
+    @classmethod
+    def competition_image_pairs(
+        cls, org: str, competition: str
+    ) -> tuple[tuple[str, str], tuple[str, str]]:
+        return cls.image_names(org, competition), (
             f"nitroai/{org}-{competition}-notebook:latest",
             f"nitroai/{org}-{competition}-judge-proxy:latest",
         )
@@ -272,38 +282,43 @@ class DockerBackend:
         return code == 0
 
     async def images(self, org: str, competition: str) -> dict[str, Any]:
-        primary = self.image_names(org, competition)
-        ready = await asyncio.gather(
-            *(self._image_present(image) for image in (*primary, *FALLBACK_IMAGES))
-        )
+        primary, legacy = self.competition_image_pairs(org, competition)
         saved = self._saved_images(org, competition)
-        legacy_fallbacks = (
-            f"naij-fallback/{org}-{competition}-notebook:latest",
-            f"naij-fallback/{org}-{competition}-judge-proxy:latest",
-        )
-        values: dict[str, Any] = {}
-        for index, role in enumerate(("notebook", "proxy")):
-            primary_ready, fallback_ready = ready[index], ready[index + 2]
-            use_fallback = not primary_ready and fallback_ready and bool(
-                saved
-                and saved[index]
-                in (FALLBACK_IMAGES[index], legacy_fallbacks[index])
-            )
-            values[role] = {
-                "name": FALLBACK_IMAGES[index] if use_fallback else primary[index],
-                "state": (
-                    ImageState.READY.value
-                    if primary_ready or use_fallback
-                    else ImageState.MISSING.value
-                ),
-                "fallback": use_fallback,
-                "fallback_source": FALLBACK_IMAGES[index] if use_fallback else None,
-            }
-        return values
 
-    async def _preferred_images(self, org: str, competition: str) -> tuple[str, str]:
-        images = await self.images(org, competition)
-        return images["notebook"]["name"], images["proxy"]["name"]
+        async def resolve(index: int) -> dict[str, Any]:
+            fallback = FALLBACK_IMAGES[index]
+            old_fallback = V3_0_2_FALLBACK_IMAGES[index]
+            candidates = [primary[index], legacy[index]]
+            if saved:
+                image = saved[index]
+                if image == "naij-fallback/" + legacy[index].removeprefix("nitroai/"):
+                    image = fallback
+                if image in candidates:
+                    candidates.remove(image)
+                    candidates.insert(0, image)
+                elif image in (fallback, old_fallback):
+                    candidates.insert(0, image)
+                    if image == old_fallback:
+                        candidates.append(fallback)
+
+            for candidate in candidates:
+                if await self._image_present(candidate):
+                    use_fallback = candidate in (fallback, old_fallback)
+                    return {
+                        "name": candidate,
+                        "state": ImageState.READY.value,
+                        "fallback": use_fallback,
+                        "fallback_source": candidate if use_fallback else None,
+                    }
+            return {
+                "name": primary[index],
+                "state": ImageState.MISSING.value,
+                "fallback": False,
+                "fallback_source": None,
+            }
+
+        notebook, proxy = await asyncio.gather(resolve(0), resolve(1))
+        return {"notebook": notebook, "proxy": proxy}
 
     async def _volume_details(self, name: str) -> dict[str, Any] | None:
         code, stdout, _ = await self.run(
@@ -516,7 +531,7 @@ class DockerBackend:
                 f"{names['config']}:{JUPYTER_CONFIG_DIR}:ro",
             ],
             "environment": {
-                "JUPYTER_CONFIG_PATH": JUPYTER_CONFIG_DIR,
+                "JUPYTER_CONFIG_PATH": JUPYTER_CONFIG_PATH,
                 "PROXY_URL": "http://submission-proxy:9000",
                 "NITRO_SUBMISSION_PROXY_URL": "http://submission-proxy:9000",
                 "PROXY_URL_CLIENT": proxy_path,
@@ -595,7 +610,7 @@ class DockerBackend:
         notebook["volumes"][notebook["volumes"].index(old_mount)] = (
             f"{self.names(org, competition)['config']}:{JUPYTER_CONFIG_DIR}:ro"
         )
-        notebook["environment"]["JUPYTER_CONFIG_PATH"] = JUPYTER_CONFIG_DIR
+        notebook["environment"]["JUPYTER_CONFIG_PATH"] = JUPYTER_CONFIG_PATH
         self._atomic_compose(path, compose)
         return original
 
@@ -832,14 +847,16 @@ class DockerBackend:
     @staticmethod
     def _image_not_found(error: WireError) -> bool:
         details = "\n".join((error.message, *error.logs)).lower()
-        return any(
+        # A registry may hide private repositories behind the ambiguous
+        # "repository does not exist or may require 'docker login'" response.
+        if any(
             marker in details
-            for marker in (
-                "manifest unknown",
-                "pull access denied",
-                "repository does not exist",
-                "requested access to the resource is denied",
-            )
+            for marker in ("denied", "unauthorized", "forbidden", "authentication required", "docker login")
+        ):
+            return False
+        return bool(
+            re.search(r"\b(?:(?:manifest|name)[ _]unknown|manifest not found)\b", details)
+            or re.search(r'failed to resolve reference "?([^"\s]+)"?: \1: not found\b', details)
         )
 
     async def _pull(
@@ -852,56 +869,46 @@ class DockerBackend:
                 stage="validating",
                 status=400,
             )
-        images = self.image_names(org, competition)
-        current = await self.images(org, competition)
-        saved = self._saved_images(org, competition)
-        missing = [
-            index
-            for index, role in enumerate(("notebook", "proxy"))
-            if current[role]["state"] != ImageState.READY.value
-        ]
-        cached_migrations = {
-            index
-            for index in missing
-            if policy == "never"
-            and saved
-            and saved[index] == V3_0_2_FALLBACK_IMAGES[index]
-            and await self._image_present(FALLBACK_IMAGES[index])
-        }
-        unresolved = [index for index in missing if index not in cached_migrations]
-        if policy == "never" and unresolved:
-            raise WireError(
-                ErrorType.OPERATION_FAILED.value,
-                f"Image is missing and pull policy is never: {images[unresolved[0]]}",
-                stage="pulling",
-                status=409,
-            )
-        selected = list(range(2)) if policy == "always" else missing if policy == "missing" else []
-        resolved = [
-            current[role].get("name") or images[index]
-            if current[role]["state"] == ImageState.READY.value
-            else images[index]
-            for index, role in enumerate(("notebook", "proxy"))
-        ]
-        for index in cached_migrations:
-            resolved[index] = FALLBACK_IMAGES[index]
+        primary, legacy = self.competition_image_pairs(org, competition)
+        resolved = list(primary)
+        if policy == "always":
+            selected = [0, 1]
+        else:
+            current = await self.images(org, competition)
+            selected = []
+            for index, role in enumerate(("notebook", "proxy")):
+                if current[role]["state"] == ImageState.READY.value:
+                    resolved[index] = current[role]["name"]
+                elif policy == "never":
+                    raise WireError(
+                        ErrorType.OPERATION_FAILED.value,
+                        f"Image is missing and pull policy is never: {primary[index]}",
+                        stage="pulling",
+                        status=409,
+                    )
+                else:
+                    selected.append(index)
         for step, index in enumerate(selected, 1):
-            image = images[index]
-            message = f"Pulling contest image {step}/{len(selected)}: {image}"
-            await progress("pulling", message)
-            try:
-                await self._pull_image(image, message, progress)
-                resolved[index] = image
-            except WireError as error:
-                if not self._image_not_found(error):
-                    raise
+            for image in (primary[index], legacy[index]):
+                message = f"Pulling contest image {step}/{len(selected)}: {image}"
+                await progress("pulling", message)
+                try:
+                    await self._pull_image(image, message, progress)
+                except WireError as error:
+                    if not self._image_not_found(error):
+                        raise
+                else:
+                    resolved[index] = image
+                    break
+            else:
                 fallback = FALLBACK_IMAGES[index]
                 await progress(
                     "pulling",
                     f"No contest image is published; using fallback {fallback}",
                 )
-                fallback_message = f"Pulling fallback image {step}/{len(selected)}: {fallback}"
-                await self._pull_image(fallback, fallback_message, progress)
+                if policy == "always" or not await self._image_present(fallback):
+                    message = f"Pulling fallback image {step}/{len(selected)}: {fallback}"
+                    await self._pull_image(fallback, message, progress)
                 resolved[index] = fallback
         return resolved[0], resolved[1]
 
@@ -998,7 +1005,8 @@ class DockerBackend:
         )
 
     async def _wait_services_with_proxy_fallback(
-        self, org: str, competition: str, timeout: int, progress: Progress
+        self, org: str, competition: str, timeout: int, progress: Progress,
+        *, allow_pull: bool,
     ) -> None:
         try:
             await self._wait_services(org, competition, timeout, progress)
@@ -1007,19 +1015,23 @@ class DockerBackend:
             saved = self._saved_images(org, competition)
             if (
                 not saved
-                or saved[1] != self.image_names(org, competition)[1]
                 or not any(S3_PROXY_CONFIG_ERROR in line for line in error.logs)
+                or not any(saved[1] == pair[1] for pair in self.competition_image_pairs(org, competition))
             ):
                 raise
+            fallback = FALLBACK_IMAGES[1]
+            cached = await self._image_present(fallback)
+            if not cached and not allow_pull:
+                raise
 
-        fallback = FALLBACK_IMAGES[1]
-        message = f"Pulling compatible submission proxy fallback: {fallback}"
         await progress(
             "pulling",
             "Contest proxy requires unavailable S3 configuration; using compatible fallback",
         )
-        if not await self._image_present(fallback):
-            await self._pull_image(fallback, message, progress)
+        if not cached:
+            await self._pull_image(
+                fallback, f"Pulling compatible submission proxy fallback: {fallback}", progress
+            )
 
         with open(self.compose_path(org, competition), encoding="utf-8") as stream:
             compose = json.load(stream)
@@ -1073,10 +1085,7 @@ class DockerBackend:
             if os.path.isfile(compose_path):
                 with open(compose_path, encoding="utf-8") as stream:
                     compose = json.load(stream)
-            elif any(
-                resolved_images[index] == FALLBACK_IMAGES[index]
-                for index in range(2)
-            ):
+            elif resolved_images != self.image_names(org, competition):
                 compose = {
                     "services": {
                         "jupyter-server": {},
@@ -1158,7 +1167,8 @@ class DockerBackend:
                 await self.run(command, timeout=float(options.get("wait_timeout") or 120) + 120)
                 await progress("verifying", "Checking Jupyter and submission proxy routes")
                 await self._wait_services_with_proxy_fallback(
-                    org, competition, int(options.get("wait_timeout") or 120), progress
+                    org, competition, int(options.get("wait_timeout") or 120), progress,
+                    allow_pull=pull_policy != "never",
                 )
                 await self._finish_legacy(legacy_context)
             except BaseException:
@@ -1192,8 +1202,8 @@ class DockerBackend:
                     stage="validating",
                     status=409,
                 )
-            primary_images = self.image_names(org, competition)
-            for image in primary_images:
+            primary_images, legacy_images = self.competition_image_pairs(org, competition)
+            for image in (*primary_images, *legacy_images):
                 if await self._image_present(image):
                     await progress("applying", f"Removing image tag {image}")
                     await self.run(["docker", "image", "rm", image], timeout=60)
@@ -1238,6 +1248,7 @@ class DockerBackend:
                     competition,
                     int(options.get("wait_timeout") or 120),
                     progress,
+                    allow_pull=False,
                 )
             return await self.inspect_competition(org, competition)
         if action in {"delete-container", "delete-workspace"}:

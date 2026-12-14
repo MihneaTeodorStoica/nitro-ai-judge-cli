@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stdout
 import sys
-from typing import Any
+from typing import Any, TextIO
 
 from . import __version__
 from .api import cmd_login, configure_runtime, get_auth, require_auth
@@ -12,7 +13,6 @@ from .completion import candidates as completion_candidates, script as completio
 from .config import (
     DEFAULT_PAGE_SIZE,
     DEFAULT_SUBMISSION_PAGE_SIZE,
-    TASK_FILE_CATEGORIES,
 )
 from .contests import (
     cmd_contests,
@@ -52,13 +52,19 @@ from .state import (
     update_cache,
 )
 from .submissions import (
+    cached_submission_selection,
+    cached_submission_snapshot,
+    cached_username,
     cmd_set_final,
     cmd_submission,
     cmd_submissions,
     cmd_submit,
     get_username,
+    owned_submission_reference,
     print_submission_details,
     print_submissions,
+    selected_submission_mode,
+    submission_mode,
 )
 
 
@@ -145,6 +151,25 @@ def _resolve_task_reference(
     return task_id, task_number(tasks, task_id)
 
 
+def _resolve_submission_target(
+    args: argparse.Namespace, context: dict[str, Any], username: str | None,
+) -> tuple[str, dict[str, str | None], str | None]:
+    reference = getattr(args, "submission_id", None) or owned_submission_reference(context, username)
+    if not reference:
+        raise ValueError("no submission selected; run `naij ls` and `naij use`")
+    contest = selected_contest(context) or (None, None)
+    task_id = selected_task(context)
+    scope = {
+        "org": getattr(args, "org", None) or contest[0],
+        "comp": getattr(args, "comp", None) or contest[1],
+        "task_id": getattr(args, "task_id", None) or task_id,
+    }
+    mode = getattr(args, "mode", None)
+    if mode is None and (scope["org"], scope["comp"], scope["task_id"]) == (*contest, task_id):
+        mode = selected_submission_mode(context, reference, username)
+    return reference, scope, mode
+
+
 def _context_error(error: ValueError) -> int:
     print(f"Error: {error}")
     return 1
@@ -167,7 +192,9 @@ def _play_onboarding() -> int:
 def _show_context(context: dict[str, Any]) -> int:
     contest = selected_contest(context)
     task = selected_task(context)
-    submission = selected_submission(context)
+    submission = (
+        owned_submission_reference(context, cached_username()) if context.get("submission") else None
+    )
     print(f"Contest: {contest[0]}/{contest[1]}" if contest else "Contest: (none)")
     if task is None:
         print("Task: (none)")
@@ -259,9 +286,38 @@ def _cache_entry(
     if not isinstance(bucket, dict) or key not in bucket:
         return None
     items = bucket[key]
-    if not isinstance(items, list):
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
         return None
-    return [item for item in items if isinstance(item, dict)]
+    return items
+
+
+def _cached_task(
+    context: dict[str, Any], contest: tuple[str, str] | None, task_id: str | None,
+) -> tuple[dict[str, Any], int] | None:
+    if contest is None or task_id is None:
+        return None
+    for number, item in enumerate(_cache_entry(context, "tasks", "/".join(contest)) or (), 1):
+        if item.get("id") is None or str(item["id"]) != task_id:
+            continue
+        selected = context.get("task")
+        if isinstance(selected, dict) and str(selected.get("id")) == task_id:
+            item = {**item, **selected, "id": item["id"]}
+        return item, number
+    return None
+
+
+def _cached_contest(
+    context: dict[str, Any], contest: tuple[str, str] | None,
+) -> dict[str, Any] | None:
+    cache = context.get("cache")
+    bucket = cache.get("contests") if isinstance(cache, dict) else None
+    if isinstance(bucket, dict) and contest is not None:
+        for values in bucket.values():
+            if isinstance(values, list):
+                for item in values:
+                    if selected_contest({"contest": item}) == contest:
+                        return item
+    return None
 
 
 def _offline_error(message: str, command: str) -> int:
@@ -299,20 +355,17 @@ def _dispatch_offline(args: argparse.Namespace) -> int:
             print_tasks(items)
             return 0
         key = f"{contest[0]}/{contest[1]}/{task_id}"
-        items = _cache_entry(context, "submissions", key)
-        if items is None:
+        snapshot = cached_submission_snapshot(key, cached_username(), context=context)
+        if snapshot is None:
             return _offline_error(
-                f"no cached submissions are available for {key}", "naij ls"
+                f"no cached submissions are available for {key} and the current account", "naij ls"
             )
-        print("[cached; freshness unavailable]")
+        owner, items = snapshot
+        print(f"[cached; freshness unavailable] submissions for {owner}")
         if not items:
             print_submissions([], "partial")
         for item in items:
-            mode = str(
-                item.get("_mode")
-                or ("complete" if "completeTaskScore" in item else "partial")
-            )
-            print_submissions([item], mode)
+            print_submissions([item], submission_mode(item))
         return 0
 
     if not contest:
@@ -324,68 +377,35 @@ def _dispatch_offline(args: argparse.Namespace) -> int:
                 "the selected submission has no task context", "naij use"
             )
         key = f"{contest[0]}/{contest[1]}/{task_id}"
-        items = _cache_entry(context, "submissions", key)
-        submission = next(
-            (
-                item
-                for item in items or []
-                if str(item.get("id")) == submission_id
-            ),
-            None,
-        )
-        if submission is None:
+        selection = cached_submission_selection(key, cached_username(), context=context)
+        if selection is None:
             return _offline_error(
-                f"submission {submission_id} is missing from the cached {key} list",
+                f"the selected submission is missing from the cached {key} list for the current account",
                 "naij show",
             )
-        selected = context.get("submission")
-        if isinstance(selected, dict) and str(selected.get("id")) == submission_id:
-            submission = {**submission, **selected}
-        print("[cached; freshness unavailable]")
+        owner, submission = selection
+        print(f"[cached; freshness unavailable] submission for {owner}")
         print_submission_details(submission)
         return 0
 
     if task_id is not None:
-        items = _cache_entry(context, "tasks", f"{contest[0]}/{contest[1]}")
-        task = next(
-            (item for item in items or [] if str(item.get("id")) == task_id), None
-        )
-        if task is None:
+        match = _cached_task(context, contest, task_id)
+        if match is None:
             return _offline_error(
                 f"task {task_id} is missing from the cached task list", "naij show"
             )
-        selected = context.get("task")
-        if isinstance(selected, dict) and str(selected.get("id")) == task_id:
-            task = {**task, **selected}
+        task, number = match
         if "statement" not in task:
             return _offline_error(
                 f"cached details for task {task_id} are incomplete", "naij show"
             )
-        display_id = selected_task_number(context) or task_id
         print("[cached; freshness unavailable]")
-        if display_id != task_id:
-            print(f"Task number: {display_id}")
+        if str(number) != task_id:
+            print(f"Task number: {number}")
         print_task(task_id, task)
         return 0
 
-    cache = context.get("cache")
-    bucket = cache.get("contests") if isinstance(cache, dict) else None
-    cached_contest = None
-    if isinstance(bucket, dict):
-        for values in bucket.values():
-            if not isinstance(values, list):
-                continue
-            cached_contest = next(
-                (
-                    item
-                    for item in values
-                    if isinstance(item, dict)
-                    and selected_contest({"contest": item}) == contest
-                ),
-                None,
-            )
-            if cached_contest is not None:
-                break
+    cached_contest = _cached_contest(context, contest)
     if cached_contest is None:
         return _offline_error(
             f"{contest[0]}/{contest[1]} is missing from the competition cache",
@@ -394,6 +414,15 @@ def _dispatch_offline(args: argparse.Namespace) -> int:
     print("[cached; freshness unavailable]")
     print_competitions([cached_contest])
     return 0
+
+
+def _cmd_doctor(_: argparse.Namespace) -> int:
+    from .diagnostics import collect_diagnostics
+
+    report = collect_diagnostics()
+    for key, value in report.items():
+        print(f"{key}: {value}")
+    return int(report["exit_status"])
 
 
 def _cmd_cache(args: argparse.Namespace) -> int:
@@ -458,6 +487,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     login = sub.add_parser("login", help="Login to Nitro Judge")
     login.add_argument("--username")
+    login.add_argument("--jupyter-url", help="Sign in separately to this Contestant Cloud notebook base URL")
     login.add_argument(
         "--password-stdin",
         action="store_true",
@@ -467,6 +497,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("logout", help="Remove saved CLI credentials")
 
     sub.add_parser("tui", help="Open the full-screen contest cockpit")
+    sub.add_parser("doctor", help="Show read-only diagnostics")
 
     contests = sub.add_parser("contests", help="List competitions")
     contests.add_argument("--page", type=int, default=1)
@@ -482,9 +513,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     download = sub.add_parser("download-data", help="Download task data files")
     download.add_argument("targets", nargs="*", help="[competition] [task]")
-    download.add_argument("-c", "--category", action="append", choices=sorted(TASK_FILE_CATEGORIES))
+    download.add_argument("-c", "--category", action="append", metavar="CATEGORY",
+                          help="Built-in or server-advertised category key (see --list)")
     download.add_argument("-d", "--out-dir")
-    download.add_argument("-o", "--output", help="Output path for one category")
+    download.add_argument("-o", "--output", help="Output path for one category; - writes raw bytes to stdout")
     download.add_argument("-f", "--force", action="store_true", help="Overwrite files")
     download.add_argument(
         "--list",
@@ -515,6 +547,7 @@ def build_parser() -> argparse.ArgumentParser:
     submission.add_argument("--org")
     submission.add_argument("--comp")
     submission.add_argument("--task-id")
+    submission.add_argument("-m", "--mode", choices=("partial", "complete"))
     submission.add_argument("-w", "--wait", action="store_true")
     submission.add_argument("--wait-timeout", type=positive_seconds, default=180)
 
@@ -549,10 +582,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     internal = sub.add_parser("__complete", add_help=False)
     internal.add_argument("words", nargs=argparse.REMAINDER)
+    from .json_output import add_options
+    add_options(parser)
     return parser
 
 
-def _dispatch_authenticated(args: argparse.Namespace) -> int:
+def _dispatch_authenticated(args: argparse.Namespace, *, download_stdout: TextIO | None = None) -> int:
+    if download_stdout is not None and (not args.category or len(args.category) != 1):
+        print("Error: --output - requires exactly one --category")
+        return 1
     auth_data = require_auth()
     if not auth_data:
         return 1
@@ -608,6 +646,7 @@ def _dispatch_authenticated(args: argparse.Namespace) -> int:
                 output_path=args.output,
                 force=args.force,
                 list_only=args.list_only,
+                **({"stdout": download_stdout} if download_stdout is not None else {}),
             )
         elif args.cmd == "submit":
             result = cmd_submit(
@@ -621,33 +660,31 @@ def _dispatch_authenticated(args: argparse.Namespace) -> int:
         else:
             result = cmd_submissions(
                 cookies, bearer, org, comp, task_id,
-                author=args.author or get_username(state),
+                author=args.author or get_username(state) or None,
                 page=args.page,
                 page_size=args.page_size,
                 mode=args.mode,
+                username=get_username(state) or None,
             )
         if result and inherited:
             print("Hint: refresh the selection with `naij use ORG/COMP TASK`.")
         return result
 
     if args.cmd == "submission":
-        submission_id = args.submission_id or selected_submission(context)
-        if not submission_id:
-            return _context_error(ValueError("no submission selected; run `naij ls` and `naij use`"))
-        contest = selected_contest(context)
+        try:
+            submission_id, scope, mode = _resolve_submission_target(
+                args, context, get_username(state) if state else None,
+            )
+        except ValueError as exc:
+            return _context_error(exc)
         return cmd_submission(
-            cookies,
-            bearer,
-            submission_id,
-            org=args.org or (contest[0] if contest else None),
-            comp=args.comp or (contest[1] if contest else None),
-            task_id=args.task_id or selected_task(context),
-            wait=args.wait,
-            wait_timeout=args.wait_timeout,
+            cookies, bearer, submission_id, **scope, mode=mode,
+            wait=args.wait, wait_timeout=args.wait_timeout,
         )
 
     if args.cmd in {"set-final", "unset-final"}:
-        submission_id = args.submission_id or selected_submission(context)
+        username = get_username(state) if state else None
+        submission_id = args.submission_id or owned_submission_reference(context, username)
         if not submission_id:
             return _context_error(ValueError("no submission selected; run `naij ls` and `naij use`"))
         contest = selected_contest(context)
@@ -659,6 +696,7 @@ def _dispatch_authenticated(args: argparse.Namespace) -> int:
             org=contest[0] if contest else None,
             comp=contest[1] if contest else None,
             task_id=selected_task(context),
+            username=username,
         )
 
     if args.cmd == "ls":
@@ -669,16 +707,18 @@ def _dispatch_authenticated(args: argparse.Namespace) -> int:
         if task_id is None:
             result = cmd_tasks(cookies, bearer, contest[0], contest[1])
         else:
+            username = get_username(state) or None
             result = cmd_submissions(
                 cookies,
                 bearer,
                 contest[0],
                 contest[1],
                 task_id,
-                author=get_username(state),
+                author=username,
                 page=None,
                 page_size=DEFAULT_SUBMISSION_PAGE_SIZE,
                 mode="both",
+                username=username,
             )
         if result:
             print("Hint: refresh the selection with `naij use`.")
@@ -689,12 +729,13 @@ def _dispatch_authenticated(args: argparse.Namespace) -> int:
         task_id = selected_task(context)
         submission_id = selected_submission(context)
         if submission_id:
-            result = cmd_submission(
-                cookies, bearer, submission_id,
-                org=contest[0] if contest else None,
-                comp=contest[1] if contest else None,
-                task_id=task_id,
-            )
+            try:
+                reference, scope, mode = _resolve_submission_target(
+                    args, context, get_username(state) if state else None,
+                )
+            except ValueError as exc:
+                return _context_error(exc)
+            result = cmd_submission(cookies, bearer, reference, **scope, mode=mode)
             if result:
                 print("Hint: refresh the selection with `naij use`.")
             return result
@@ -744,6 +785,9 @@ def main(argv: list[str] | None = None) -> int:
         configure_state_dir(args.state_dir)
     configure_runtime(args.api_url, args.submission_proxy)
 
+    if getattr(args, "json", False):
+        from .json_output import dispatch
+        return dispatch(args)
     if args.cmd == "__complete":
         words = list(args.words)
         if words and words[0] == "--":
@@ -768,8 +812,10 @@ def main(argv: list[str] | None = None) -> int:
             if enabled
         ]
         if conflicts:
-            print(f"Error: --list cannot be used with {', '.join(conflicts)}")
+            print(f"Error: --list cannot be used with {', '.join(conflicts)}", file=sys.stderr if args.output == "-" else sys.stdout)
             return 1
+    if args.cmd == "doctor":
+        return _cmd_doctor(args)
     if args.cmd == "cache":
         return _cmd_cache(args)
     if args.cmd in {"ls", "show"} and args.offline:
@@ -789,27 +835,16 @@ def main(argv: list[str] | None = None) -> int:
             if not password:
                 print("Error: --password-stdin received an empty password.", file=sys.stderr)
                 return 2
-        result = cmd_login(args.username, password)
-        if result == 0:
-            from .play_manager_lifecycle import (
-                load_manager_config,
-                sync_manager_credentials,
-            )
-
-            if load_manager_config() is not None:
-                try:
-                    sync_manager_credentials(required=False)
-                except Exception as exc:
-                    print(
-                        f"warning: Play manager login synchronization failed ({exc}); "
-                        "run `naij play manager sync-credentials`",
-                        file=sys.stderr,
-                    )
-        return result
+        if args.jupyter_url is not None:
+            return cmd_login(args.username, password, jupyter_url=args.jupyter_url)
+        return cmd_login(args.username, password)
     if args.cmd == "logout":
+        from .cloud import clear_session
+
         try:
+            clear_session()
             removed = clear_credentials()
-        except CredentialsError as exc:
+        except (CredentialsError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
         print("Logged out." if removed else "Already logged out.")
@@ -823,7 +858,7 @@ def main(argv: list[str] | None = None) -> int:
 
         return run_tui()
     if args.cmd == "play":
-        if args.play_action == "manager":
+        if args.play_action in {"manager", "ls", "operations", "operation"}:
             return cmd_play(args)
         context = load_context()
         inherited = not getattr(args, "competition", None)
@@ -838,6 +873,10 @@ def main(argv: list[str] | None = None) -> int:
         if result and inherited:
             print("Hint: refresh the selection with `naij use ORG/COMP`.")
         return result
+    if args.cmd == "download-data" and args.output == "-":
+        stdout = sys.stdout
+        with redirect_stdout(sys.stderr):
+            return _dispatch_authenticated(args, download_stdout=stdout)
     return _dispatch_authenticated(args)
 
 

@@ -9,10 +9,10 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 try:
-    from aiohttp import WSMsgType, web
+    from aiohttp import WSMsgType, WSServerHandshakeError, web
     from aiohttp.test_utils import TestClient, TestServer
 except ImportError:  # pragma: no cover - host-only installs intentionally omit manager extras
-    WSMsgType = web = TestClient = TestServer = None
+    WSMsgType = WSServerHandshakeError = web = TestClient = TestServer = None
 
 if web is not None:
     from nitro_ai_judge_cli.manager.app import (
@@ -44,13 +44,6 @@ class FakeBackend:
     @staticmethod
     def names(org: str, competition: str) -> dict[str, str]:
         return {"jupyter_alias": "127.0.0.1", "proxy_alias": "127.0.0.1"}
-
-    @staticmethod
-    def image_names(org: str, competition: str) -> tuple[str, str]:
-        return (
-            f"nitroai/{org}-{competition}-notebook:latest",
-            f"nitroai/{org}-{competition}-judge-proxy:latest",
-        )
 
     async def discover(self) -> list[dict]:
         return []
@@ -151,7 +144,7 @@ class ManagerBackendModelTests(unittest.TestCase):
         )
         self.assertEqual(
             notebook["environment"]["JUPYTER_CONFIG_PATH"],
-            "/etc/naij-jupyter",
+            "/etc/naij-jupyter:/etc/jupyter",
         )
         self.assertIn(
             "naij-play-org-contest-jupyter-config:/etc/naij-jupyter:ro",
@@ -392,7 +385,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
             notebook = json.load(stream)["services"]["jupyter-server"]
         self.assertEqual(
             notebook["environment"]["JUPYTER_CONFIG_PATH"],
-            "/etc/naij-jupyter",
+            "/etc/naij-jupyter:/etc/jupyter",
         )
         self.assertIn(
             "naij-play-org-contest-jupyter-config:/etc/naij-jupyter:ro",
@@ -522,7 +515,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.backend.run = AsyncMock(return_value=(0, "", ""))
 
         await self.backend._wait_services_with_proxy_fallback(
-            "org", "contest", 120, AsyncMock()
+            "org", "contest", 120, AsyncMock(), allow_pull=True
         )
 
         self.backend._pull_image.assert_awaited_once()
@@ -548,10 +541,41 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         images = await self.backend.images("org", "contest")
         self.assertFalse(images["notebook"]["fallback"])
         self.assertTrue(images["proxy"]["fallback"])
-        self.assertEqual(
-            await self.backend._preferred_images("org", "contest"),
-            (primary[0], FALLBACK_IMAGES[1]),
+
+    async def test_legacy_proxy_recovery_with_never_uses_only_cached_fallback(self) -> None:
+        _, legacy = self.backend.competition_image_pairs("org", "contest")
+        self.backend._atomic_compose(
+            self.backend.compose_path("org", "contest"),
+            self.backend._compose(
+                "org", "contest", gpu=False, pull_policy="never", images=legacy
+            ),
         )
+        error = WireError(
+            "operation_failed", "Proxy exited",
+            logs=(
+                "proxy | Missing required environment variables: "
+                "S3_URL, S3_BUCKET, S3_ACCESS_KEY_ID",
+            ),
+        )
+        self.backend._wait_services = AsyncMock(side_effect=(error, error, None))
+        self.backend._image_present = AsyncMock(side_effect=(False, True))
+        self.backend._pull_image = AsyncMock()
+        self.backend.run = AsyncMock(return_value=(0, "", ""))
+
+        with self.assertRaisesRegex(WireError, "Proxy exited"):
+            await self.backend._wait_services_with_proxy_fallback(
+                "org", "contest", 120, AsyncMock(), allow_pull=False
+            )
+        self.assertEqual(self.backend._saved_images("org", "contest"), legacy)
+        self.backend.run.assert_not_awaited()
+
+        await self.backend._wait_services_with_proxy_fallback(
+            "org", "contest", 120, AsyncMock(), allow_pull=False
+        )
+        self.assertEqual(
+            self.backend._saved_images("org", "contest"), (legacy[0], FALLBACK_IMAGES[1])
+        )
+        self.backend._pull_image.assert_not_awaited()
 
     async def test_proxy_fallback_does_not_mask_other_startup_errors(self) -> None:
         self.backend._wait_services = AsyncMock(
@@ -564,13 +588,13 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.backend._pull_image = AsyncMock()
         with self.assertRaisesRegex(WireError, "exited before becoming ready"):
             await self.backend._wait_services_with_proxy_fallback(
-                "org", "contest", 120, AsyncMock()
+                "org", "contest", 120, AsyncMock(), allow_pull=True
             )
         self.backend._pull_image.assert_not_awaited()
 
     async def test_delete_image_clears_fallback_selection(self) -> None:
-        primary = tuple(self.backend.image_names("org", "contest"))
-        image_candidates = tuple(dict.fromkeys((*primary, *FALLBACK_IMAGES)))
+        primary, legacy = self.backend.competition_image_pairs("org", "contest")
+        image_candidates = {*primary, *legacy, *FALLBACK_IMAGES}
         self.backend._atomic_compose(
             self.backend.compose_path("org", "contest"),
             self.backend._compose(
@@ -599,7 +623,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
             command for command in commands if command[:3] == ["docker", "image", "rm"]
         ]
         self.assertEqual(
-            removed, [["docker", "image", "rm", image] for image in primary]
+            removed, [["docker", "image", "rm", image] for image in (*primary, *legacy)]
         )
         self.assertTrue(all("--force" not in command for command in removed))
         self.assertFalse(
@@ -701,12 +725,12 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         )
 
         async def run(command: list[str], **_kwargs):
-            if command[:2] == ["docker", "pull"] and command[2].startswith(
-                "nitroai/org-contest-"
-            ):
+            if command[:3] == ["docker", "image", "inspect"]:
+                return 1, "", ""
+            if command[:2] == ["docker", "pull"] and command[2] not in FALLBACK_IMAGES:
                 raise WireError(
                     "operation_failed",
-                    "pull access denied: repository does not exist",
+                    "manifest unknown",
                     stage="pulling",
                 )
             return 0, "", ""
@@ -753,10 +777,11 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_network_pull_errors_do_not_switch_to_fallback(self) -> None:
+        notebook, proxy = self.backend.image_names("org", "contest")
         self.backend.images = AsyncMock(
             return_value={
-                "notebook": {"state": "missing"},
-                "proxy": {"state": "ready"},
+                "notebook": {"name": notebook, "state": "missing"},
+                "proxy": {"name": proxy, "state": "ready"},
             }
         )
         self.backend.run = AsyncMock(
@@ -857,6 +882,8 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/nitro/api/v1/health", headers=self.host)
         self.assertEqual(response.status, 200)
         response = await self.client.get("/nitro/api/v1/competitions", headers=self.host)
+        self.assertEqual(response.status, 401)
+        response = await self.client.get("/nitro/api/v1/operations", headers=self.host)
         self.assertEqual(response.status, 401)
 
     async def test_sse_is_authenticated_coalesced_and_updates_every_tab(self) -> None:
@@ -1017,20 +1044,17 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
             "Type": "container",
             "Actor": {"Attributes": {"name": "unrelated"}},
         }
-        image = {
-            "Type": "image",
-            "Actor": {
-                "Attributes": {
-                    "name": "nitroai/org-contest-notebook:latest"
-                }
-            },
-        }
         fallback = {
             "Type": "image",
             "Actor": {"Attributes": {"name": FALLBACK_IMAGES[0]}},
         }
         self.assertEqual(_docker_event_competitions(self.app, owned), {"org/contest"})
-        self.assertEqual(_docker_event_competitions(self.app, image), {"org/contest"})
+        for name in (
+            "nitroai/org-contest-notebook:latest",
+            "docker.io/nitroai/org_contest_judge-proxy:latest",
+        ):
+            image = {"Type": "image", "Actor": {"Attributes": {"name": name}}}
+            self.assertEqual(_docker_event_competitions(self.app, image), {"org/contest"})
         self.assertEqual(_docker_event_competitions(self.app, fallback), {"org/contest"})
         self.assertEqual(_docker_event_competitions(self.app, foreign), set())
 
@@ -1285,26 +1309,35 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("should-not-leak", text)
         self.assertIn("[redacted]", text)
 
-    async def test_rolling_log_follow_emits_only_new_lines(self) -> None:
-        class RollingBackend(FakeBackend):
-            def __init__(self) -> None:
-                super().__init__()
-                self.tails = iter(("A\nB\nC", "B\nC\nD"))
-
-            async def logs(self, org: str, competition: str, tail: int) -> str:
-                try:
-                    return next(self.tails)
-                except StopIteration:
-                    raise asyncio.CancelledError
-
-        self.app["backend"] = RollingBackend()
-        with patch("nitro_ai_judge_cli.manager.app.asyncio.sleep", return_value=None):
+    async def _follow_log_tails(self, *tails: str) -> list[dict]:
+        with (
+            patch.object(self.app["backend"], "logs", side_effect=[*tails, asyncio.CancelledError]),
+            patch("nitro_ai_judge_cli.manager.app.asyncio.sleep", return_value=None),
+        ):
             response = await self.client.get(
                 "/nitro/api/v1/competitions/org/contest/logs/follow",
                 headers=self.auth,
             )
-            events = [json.loads(line)["line"] for line in (await response.text()).splitlines()]
-        self.assertEqual(events, ["A", "B", "C", "D"])
+            return [json.loads(line) for line in (await response.text()).splitlines()]
+
+    async def test_rolling_log_follow_marks_snapshot_and_preserves_live_repeats(self) -> None:
+        events = await self._follow_log_tails("A\nB\nC", "B\nC\nD\nD", "C\nD\nD\nD")
+        self.assertEqual(events, [
+            {"line": "A", "tail_count": 3},
+            *({"line": line} for line in ("B", "C", "D", "D", "D")),
+        ])
+
+    async def test_log_follow_marks_first_live_line_when_initial_tail_is_empty(self) -> None:
+        events = await self._follow_log_tails("", "", "ready\nready")
+        self.assertEqual(events, [{"line": "ready", "tail_count": 0}, {"line": "ready"}])
+
+    async def test_log_follow_bounds_and_redacts_snapshot(self) -> None:
+        lines = [f"line {index}" for index in range(201)]
+        lines.append("token=should-not-leak " + "x" * 8192)
+        events = await self._follow_log_tails("\n".join(lines))
+        self.assertEqual(events[0], {"line": "line 2", "tail_count": 200})
+        self.assertEqual(len(events), 200)
+        self.assertEqual(events[-1], {"line": ("token=[redacted] " + "x" * 8192)[:8192]})
 
     async def test_logged_out_dashboard_prompts_and_accepts_nitro_login(self) -> None:
         received = {}
@@ -1538,6 +1571,29 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
         operation = (await refreshed.json())["competitions"][0]["operation"]
         self.assertEqual(operation["status"], "failed")
         self.assertEqual(operation["error"]["logs"], ["network unavailable"])
+
+        for operation_id, competition, action, failed in (
+            ("other-competition", "org/other", "pull", True),
+            ("other-action", "org/contest", "stop", True),
+            ("other-status", "org/contest", "pull", False),
+        ):
+            self.store.create_operation(operation_id, competition, action, {})
+            if failed:
+                self.store.fail(operation_id, {"type": "operation_failed"})
+        history = await self.client.get(
+            "/nitro/api/v1/operations", headers=self.auth,
+            params={"competition": "org/contest", "action": "pull", "status": "failed"},
+        )
+        self.assertEqual(history.status, 200)
+        page = await history.json()
+        summary, = page["operations"]
+        self.assertEqual(summary["id"], "operation")
+        self.assertEqual(
+            summary["failure"], {"type": "operation_failed", "message": "Image pull failed"}
+        )
+        self.assertNotIn("error", summary)
+        self.assertNotIn("events", summary)
+        self.assertIsNone(page["next_offset"])
 
         self.store.create_operation("operation-2", "org/contest", "pull", {})
         self.store.finish("operation-2", {"image_state": "ready"})
@@ -1885,6 +1941,8 @@ class ManagerProxyTests(unittest.IsolatedAsyncioTestCase):
                     "query": request.query_string,
                     "authorization": request.headers.get("Authorization"),
                     "csrf": request.headers.get("X-CSRF-Token"),
+                    "origin": request.headers.get("Origin"),
+                    "xsrf": request.headers.get("X-XSRFToken"),
                     "cookie": request.headers.get("Cookie"),
                 }
             )
@@ -1921,7 +1979,39 @@ class ManagerProxyTests(unittest.IsolatedAsyncioTestCase):
             response.set_cookie("upstream_stale", "stale", path="/")
             return response
 
+        async def login(_: web.Request) -> web.Response:
+            response = web.HTTPFound("/nitro/competitions/org/contest/jupyter/")
+            response.set_cookie(
+                "jupyter_login", "notebook-session",
+                path="/nitro/competitions/org/contest/jupyter/",
+                domain="internal.invalid", secure=True, httponly=True,
+            )
+            response.set_cookie(SESSION_COOKIE, "must-not-reach-browser", path="/nitro/")
+            raise response
+
+        async def websocket_redirect(_: web.Request) -> web.Response:
+            raise web.HTTPFound("/redirected-websocket")
+
+        async def redirected_websocket(_: web.Request) -> web.Response:
+            self.followed_websocket_redirect = True
+            return web.Response()
+
+        async def require_notebook_session(request: web.Request) -> web.Response:
+            if request.cookies.get("jupyter_login") != "notebook-session":
+                return web.Response(status=401)
+            return web.Response(status=200)
+
         self.upstream = web.Application()
+        self.upstream.router.add_post("/nitro/competitions/org/contest/jupyter/login", login)
+        self.upstream.router.add_get(
+            "/nitro/competitions/{org}/{contest}/jupyter/authorized",
+            require_notebook_session,
+        )
+        self.upstream.router.add_get("/authorized", require_notebook_session)
+        self.upstream.router.add_get("/redirected-websocket", redirected_websocket)
+        self.upstream.router.add_get(
+            "/nitro/competitions/org/contest/jupyter/api/redirect/ws", websocket_redirect
+        )
         self.upstream.router.add_get("/nitro/competitions/org/contest/jupyter/api/kernels/ws", websocket)
         self.upstream.router.add_get("/nitro/competitions/org/contest/jupyter/api/headers/ws", websocket_headers)
         self.upstream.router.add_get(
@@ -2009,6 +2099,59 @@ class ManagerProxyTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((await response.json())["cookie"], "competition=fresh")
 
+    async def test_notebook_login_cookie_is_shared_only_by_paired_services(self) -> None:
+        prefix = "/nitro/competitions/org/contest"
+        logged_in = await self.client.post(
+            f"{prefix}/jupyter/login",
+            headers={"Host": "localhost:51123", "Origin": "http://localhost:51123"},
+            allow_redirects=False,
+        )
+        self.assertEqual(logged_in.status, 302)
+        cookie = logged_in.cookies["jupyter_login"]
+        self.assertTrue(cookie["secure"])
+        self.assertTrue(cookie["httponly"])
+        self.assertFalse(cookie["domain"])
+        self.assertNotIn(SESSION_COOKIE, logged_in.cookies)
+
+        for path, status in (
+            (f"{prefix}/jupyter/authorized", 200),
+            (f"{prefix}/proxy/authorized", 200),
+            (f"{prefix}-other/jupyter/authorized", 401),
+            (f"{prefix}-other/proxy/authorized", 401),
+        ):
+            with self.subTest(path=path):
+                # Apply browser Secure/Path selection to the local HTTP fixture.
+                cookies = self.client.session.cookie_jar.filter_cookies(
+                    self.client.make_url(path).with_scheme("https")
+                )
+                response = await self.client.get(path, headers=self.headers, cookies=cookies)
+                self.assertEqual(response.status, status)
+
+    async def test_only_proxy_submission_gets_extended_timeout(self) -> None:
+        prefix = "/nitro/competitions/org/contest"
+        session = self.app["http"]
+        with patch.object(session, "request", wraps=session.request) as upstream:
+            for method, path, total in (
+                ("POST", "proxy/task/73/submit?x=1", 900),
+                ("GET", "proxy/task/73/submit", 30),
+                ("POST", "proxy/task/73/submit/", 30),
+                ("POST", "proxy/task/73/submit-preview", 30),
+                ("POST", "proxy/submission-status", 30),
+                ("POST", "jupyter/task/73/submit", 30),
+            ):
+                with self.subTest(method=method, path=path):
+                    response = await self.client.request(
+                        method, f"{prefix}/{path}", headers=self.headers
+                    )
+                    self.assertEqual(response.status, 200)
+                    await response.read()
+                    timeout = upstream.call_args.kwargs["timeout"]
+                    self.assertEqual(timeout.total, total)
+                    if total == 900:
+                        self.assertEqual((timeout.connect, timeout.sock_connect), (30, 30))
+                    else:
+                        self.assertEqual(timeout, session.timeout)
+
     async def test_kernel_websocket_is_bidirectional(self) -> None:
         socket = await self.client.ws_connect(
             "/nitro/competitions/org/contest/jupyter/api/kernels/ws",
@@ -2018,6 +2161,20 @@ class ManagerProxyTests(unittest.IsolatedAsyncioTestCase):
         message = await socket.receive(timeout=2)
         self.assertEqual(message.data, "kernel-message")
         await socket.close()
+
+    async def test_notebook_websocket_refuses_to_replay_redirected_handshake(self) -> None:
+        self.followed_websocket_redirect = False
+        with self.assertRaises(WSServerHandshakeError) as raised:
+            await self.client.ws_connect(
+                "/nitro/competitions/org/contest/jupyter/api/redirect/ws",
+                headers={
+                    "Host": "localhost:51123",
+                    "Origin": "http://localhost:51123",
+                    "Cookie": "jupyter_login=notebook-session",
+                },
+            )
+        self.assertEqual(raised.exception.status, 502)
+        self.assertFalse(self.followed_websocket_redirect)
 
     async def test_kernel_websocket_preserves_protocol_and_binary_frames(self) -> None:
         protocol = "v1.kernel.websocket.jupyter.org"
@@ -2057,6 +2214,23 @@ class ManagerProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(value["csrf"])
         self.assertEqual(value["cookie"], "competition=safe")
         await socket.close()
+
+        response = await self.client.post(
+            "/nitro/competitions/org/contest/proxy/task/73/submit",
+            headers={
+                **headers,
+                "Authorization": "Bearer judge-access",
+                "Cookie": f"{SESSION_COOKIE}=manager; jupyter_login=notebook-session",
+                "Origin": "http://localhost:51123",
+                "X-XSRFToken": "jupyter-xsrf",
+            },
+        )
+        value = await response.json()
+        self.assertEqual(value["authorization"], "Bearer judge-access")
+        self.assertEqual(value["cookie"], "jupyter_login=notebook-session")
+        self.assertEqual(value["origin"], "http://localhost:51123")
+        self.assertEqual(value["xsrf"], "jupyter-xsrf")
+        self.assertIsNone(value["csrf"])
 
     async def test_local_jupyter_post_survives_manager_session_restart(self) -> None:
         stale, _ = _new_session(self.app)

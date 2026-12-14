@@ -11,6 +11,9 @@ from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+
 from nitro_ai_judge_cli import cli, play, play_manager_lifecycle, state, ui
 from nitro_ai_judge_cli.play_manager_client import ManagerClient
 from nitro_ai_judge_cli.play_manager_lifecycle import (
@@ -787,15 +790,94 @@ class ManagerConfigurationTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][-3:], ["up", "-d", "--remove-orphans"])
 
     def test_credentials_are_normalized_and_bounded(self) -> None:
-        value = normalized_credentials(
-            {"accessToken": "access", "refreshToken": "refresh", "username": "person", "cookies": ["ignored"]}
+        saved = {
+            "accessToken": "access",
+            "refreshToken": "refresh",
+            "username": "person",
+            "api_base_url": "HTTPS://Judge.example:443/api/v1/",
+            "cookies": ["ignored"],
+            "jupyter_login": "notebook-session",
+        }
+        with (
+            patch.object(play_manager_lifecycle, "load_state", return_value=saved),
+            patch.object(ManagerClient, "from_state") as from_state,
+        ):
+            self.assertTrue(play_manager_lifecycle.sync_manager_credentials())
+        self.assertEqual(
+            from_state.return_value.put_credentials.call_args.args[0],
+            {
+                "access_token": "access",
+                "refresh_token": "refresh",
+                "access_token_exp": None,
+                "refresh_token_exp": None,
+                "username": "person",
+                "api_base_url": "https://judge.example/api/v1",
+            },
         )
-        self.assertEqual(value["access_token"], "access")
-        self.assertEqual(value["refresh_token"], "refresh")
-        self.assertNotIn("cookies", value)
+        self.assertEqual(normalized_credentials({})["api_base_url"], "https://judge.nitro-ai.org/api")
+
+    def test_invalid_saved_api_scope_does_not_sync_credentials_to_default(self) -> None:
+        saved = {
+            "access_token": "access",
+            "refresh_token": "refresh",
+            "api_base_url": "https://judge.example/api?key=secret",
+        }
+        with (
+            patch.object(play_manager_lifecycle, "load_state", return_value=saved),
+            patch.object(ManagerClient, "from_state") as from_state,
+        ):
+            self.assertFalse(play_manager_lifecycle.sync_manager_credentials(required=False))
+            with self.assertRaisesRegex(RuntimeError, "Login synchronization required"):
+                play_manager_lifecycle.sync_manager_credentials()
+        from_state.assert_not_called()
 
 
 class ManagerClientTests(unittest.TestCase):
+    def test_inventory_distinguishes_empty_from_malformed_payloads(self) -> None:
+        client = ManagerClient("http://localhost", "token")
+        for payload in ({}, {"competitions": {}}, {"competitions": [{"reference": "org/contest"}, None]}):
+            with (
+                self.subTest(payload=payload),
+                patch.object(client, "_request", return_value=payload),
+                self.assertRaisesRegex(play.ManagerConnectionError, "Unexpected competition inventory"),
+            ):
+                client.competitions()
+        with patch.object(client, "_request", return_value={"competitions": []}):
+            self.assertEqual(client.competitions(), [])
+
+    def test_action_requires_a_202_with_an_operation_id(self) -> None:
+        client = ManagerClient("http://localhost", "token")
+        for status, body, error in (
+            (202, b'{"operation_id":"accepted"}', None),
+            (200, b'{"operation_id":"not-accepted"}', "expected 202"),
+            (202, b'{"operation_id":null}', "did not return an operation ID"),
+        ):
+            response = io.BytesIO(body)
+            response.status = status
+            with self.subTest(status=status, body=body), patch("urllib.request.urlopen", return_value=response):
+                if error is None:
+                    self.assertEqual(client.action("org", "contest", "play")["operation_id"], "accepted")
+                else:
+                    with self.assertRaisesRegex(play.ManagerConnectionError, error):
+                        client.action("org", "contest", "play")
+
+    def test_operation_id_is_sent_as_one_path_segment(self) -> None:
+        client = ManagerClient("http://localhost", "token")
+        operation_id = "case/sensitive?id+1"
+        path = "/nitro/api/v1/operations/case%2Fsensitive%3Fid%2B1"
+
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                response = io.BytesIO(json.dumps({"id": operation_id}).encode())
+                response.status = 200
+                with patch("urllib.request.urlopen", return_value=response) as urlopen:
+                    operation = client.cancel(operation_id) if cancel else client.operation(operation_id)
+
+                self.assertEqual(operation["id"], operation_id)
+                request = urlopen.call_args.args[0]
+                self.assertEqual(request.selector, f"{path}/cancel" if cancel else path)
+                self.assertEqual(request.get_method(), "POST" if cancel else "GET")
+
     def test_wait_operation_honors_local_stop_without_remote_cancel(self) -> None:
         client = ManagerClient("http://localhost", "token")
         stop_event = threading.Event()
@@ -825,7 +907,7 @@ class ManagerClientTests(unittest.TestCase):
             def __exit__(self, *_args):
                 return False
 
-        response = Response([b'{"line":"first"}\n', b'{"line":"second"}\n'])
+        response = Response([b'{"line":"first","tail_count":1}\n', b'{"line":"second"}\n'])
         with patch("urllib.request.urlopen", return_value=response):
             lines = list(ManagerClient("http://localhost", "token").follow_logs("org", "contest"))
         self.assertEqual(lines, ["first\n", "second\n"])
@@ -863,6 +945,54 @@ class ManagerClientTests(unittest.TestCase):
         with patch("urllib.request.urlopen", side_effect=error):
             with self.assertRaisesRegex(Exception, "stream disconnected"):
                 list(ManagerClient("http://localhost", "token").follow_logs("org", "contest"))
+
+
+class AsyncManagerLogTests(unittest.IsolatedAsyncioTestCase):
+    async def _follow(self, body: bytes, received: list[str]) -> None:
+        async def handler(_request):
+            return web.Response(body=body, content_type="application/x-ndjson")
+
+        app = web.Application()
+        app.router.add_get("/nitro/api/v1/competitions/org/contest/logs/follow", handler)
+        async with TestServer(app) as server:
+            client = ManagerClient(str(server.make_url("/")), "token")
+            async for line in client.async_follow_logs("org", "contest"):
+                received.append(line)
+
+    async def test_async_follow_keeps_string_lines_and_optional_snapshot_size(self) -> None:
+        for count in (None, 0, 2):
+            with self.subTest(count=count):
+                first = {"line": "first"}
+                if count is not None:
+                    first["tail_count"] = count
+                body = "\n".join((json.dumps(first), json.dumps({"line": "é" * 8193}), ""))
+                lines = []
+                await self._follow(body.encode(), lines)
+                self.assertEqual(lines, ["first", "é" * 8192])
+                self.assertEqual(getattr(lines[0], "tail_count", None), count)
+                self.assertFalse(hasattr(lines[1], "tail_count"))
+
+    async def test_async_follow_reports_bad_or_truncated_records_after_valid_lines(self) -> None:
+        for malformed in (
+            b"not-json\n",
+            b'["not an object"]\n',
+            b'{"line":4}\n',
+            b'{"line":"no LF"}',
+            b'{"line":"late metadata","tail_count":0}\n',
+        ):
+            with self.subTest(malformed=malformed):
+                lines = []
+                with self.assertRaisesRegex(play.ManagerConnectionError, "Invalid Play log stream record"):
+                    await self._follow(b'{"line":"kept","tail_count":0}\n' + malformed, lines)
+                self.assertEqual(lines, ["kept"])
+
+    async def test_async_follow_rejects_out_of_contract_snapshot_size(self) -> None:
+        for count in (-1, 201, True, None):
+            with self.subTest(count=count):
+                lines = []
+                with self.assertRaisesRegex(play.ManagerConnectionError, "Invalid Play log stream record"):
+                    await self._follow((json.dumps({"line": "first", "tail_count": count}) + "\n").encode(), lines)
+                self.assertEqual(lines, [])
 
 
 if __name__ == "__main__":

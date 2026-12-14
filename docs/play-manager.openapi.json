@@ -1,0 +1,2571 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "NAIJ Play Manager API",
+    "version": "3.2.0",
+    "description": "API v1. Every route requires an allowed Host. The CLI uses bearer authentication. Browser mutations require a session, a same-origin Origin header, and CSRF. Dashboard pages and competition proxy traffic are outside this contract."
+  },
+  "servers": [
+    {
+      "url": "/nitro"
+    }
+  ],
+  "paths": {
+    "/api/v1/info": {
+      "get": {
+        "operationId": "get_api_v1_info",
+        "summary": "Manager identity and compatibility",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Info"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "operationId": "get_api_v1_health",
+        "summary": "Check manager state-store health",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                },
+                "example": {
+                  "status": "healthy"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Manager state store is unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                },
+                "example": {
+                  "status": "unhealthy"
+                }
+              }
+            }
+          }
+        },
+        "description": "Healthy means that the manager can read its state store, not that any competition service is running."
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "operationId": "get_api_v1_openapi_json",
+        "summary": "This OpenAPI contract",
+        "parameters": [],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/competitions": {
+      "get": {
+        "operationId": "get_api_v1_competitions",
+        "summary": "List managed environments",
+        "parameters": [
+          {
+            "name": "cached",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ],
+              "description": "Use saved snapshots instead of runtime discovery."
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "true",
+                "false"
+              ],
+              "description": "Also merge the Nitro competition catalogue."
+            }
+          }
+        ],
+        "security": [
+          {
+            "cliBearer": []
+          },
+          {
+            "browserSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "competitions": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Competition"
+                      }
+                    },
+                    "login_sync_required": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "competitions",
+                    "login_sync_required"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/competitions/{org}/{competition}": {
+      "get": {
+        "operationId": "get_api_v1_competitions_org_competition",
+        "summary": "Refresh one environment snapshot",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+            }
+          },
+          {
+            "name": "competition",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+            }
+          }
+        ],
+        "security": [
+          {
+            "cliBearer": []
+          },
+          {
+            "browserSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Competition"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/competitions/{org}/{competition}/images": {
+      "get": {
+        "operationId": "get_api_v1_competitions_org_competition_images",
+        "summary": "Competition image availability",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+            }
+          },
+          {
+            "name": "competition",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+            }
+          }
+        ],
+        "security": [
+          {
+            "cliBearer": []
+          },
+          {
+            "browserSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Images"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/competitions/{org}/{competition}/open": {
+      "get": {
+        "operationId": "get_api_v1_competitions_org_competition_open",
+        "summary": "Get stable browser routes for a running environment",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+            }
+          },
+          {
+            "name": "competition",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+            }
+          }
+        ],
+        "security": [
+          {
+            "cliBearer": []
+          },
+          {
+            "browserSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "jupyter_url": {
+                      "type": "string"
+                    },
+                    "proxy_url": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "jupyter_url",
+                    "proxy_url"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Environment is not running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/competitions/{org}/{competition}/actions/{action}": {
+      "post": {
+        "operationId": "post_api_v1_competitions_org_competition_actions_action",
+        "summary": "Queue or reuse an active operation",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+            }
+          },
+          {
+            "name": "competition",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+            }
+          },
+          {
+            "name": "action",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "delete-container",
+                "delete-image",
+                "delete-workspace",
+                "play",
+                "pull",
+                "recreate",
+                "restart",
+                "start",
+                "stop"
+              ]
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": false,
+            "description": "Required for browser sessions and must match the configured manager origin.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "cliBearer": []
+          },
+          {
+            "browserSession": [],
+            "csrfHeader": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Operation accepted or reused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Browser security check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown action",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflicting active operation or unconfirmed workspace deletion",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "JSON request exceeds 64 KiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "description": "An identical action and options reuse the active operation ID. Deleting a workspace requires confirm_ref equal to the exact competition reference or force=true.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ActionOptions"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/competitions/{org}/{competition}/logs": {
+      "get": {
+        "operationId": "get_api_v1_competitions_org_competition_logs",
+        "summary": "Read redacted recent logs",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+            }
+          },
+          {
+            "name": "competition",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+            }
+          },
+          {
+            "name": "tail",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2000,
+              "default": 80,
+              "description": "Requested number of lines, clamped to 1\u20132000."
+            }
+          }
+        ],
+        "security": [
+          {
+            "cliBearer": []
+          },
+          {
+            "browserSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "logs": {
+                      "type": "string"
+                    },
+                    "tail": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 2000,
+                      "default": 80
+                    }
+                  },
+                  "required": [
+                    "logs",
+                    "tail"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/competitions/{org}/{competition}/logs/follow": {
+      "get": {
+        "operationId": "get_api_v1_competitions_org_competition_logs_follow",
+        "summary": "Follow redacted logs",
+        "parameters": [
+          {
+            "name": "org",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+            }
+          },
+          {
+            "name": "competition",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+            }
+          }
+        ],
+        "security": [
+          {
+            "cliBearer": []
+          },
+          {
+            "browserSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "{\"line\":\"Service starting\"}\n{\"line\":\"Service ready\"}\n"
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "description": "The stream starts with up to 200 recent lines and then follows new output. Each LF-terminated record is one JSON object.",
+        "x-stream-format": "ndjson",
+        "x-stream-item-schema": {
+          "$ref": "#/components/schemas/LogLine"
+        }
+      }
+    },
+    "/api/v1/events": {
+      "get": {
+        "operationId": "get_api_v1_events",
+        "summary": "Watch dashboard invalidations",
+        "parameters": [],
+        "security": [
+          {
+            "cliBearer": []
+          },
+          {
+            "browserSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "retry: 2000\nevent: sync\ndata: {}\n\nevent: refresh\ndata: {}\n\n: keepalive\n\n"
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "description": "A sync event is sent on connection, then refresh events after state changes. The data field contains an empty JSON object. Keepalive comments are not events.",
+        "x-stream-format": "sse",
+        "x-stream-item-schema": {
+          "$ref": "#/components/schemas/SSEEvent"
+        }
+      }
+    },
+    "/api/v1/operations": {
+      "get": {
+        "operationId": "get_api_v1_operations",
+        "summary": "List redacted operation summaries",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100000,
+              "default": 0
+            }
+          },
+          {
+            "name": "competition",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+              "description": "Canonical org/competition reference; reserved slugs are not accepted."
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "queued",
+                "running",
+                "complete",
+                "failed",
+                "cancelled",
+                "interrupted"
+              ]
+            }
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "delete-container",
+                "delete-image",
+                "delete-workspace",
+                "play",
+                "pull",
+                "recreate",
+                "restart",
+                "start",
+                "stop"
+              ]
+            }
+          }
+        ],
+        "security": [
+          {
+            "cliBearer": []
+          },
+          {
+            "browserSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationsPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "description": "Newest creation time first, with descending operation ID as the tie-breaker."
+      }
+    },
+    "/api/v1/operations/{operation_id}": {
+      "get": {
+        "operationId": "get_api_v1_operations_operation_id",
+        "summary": "Get operation detail and sequenced events",
+        "parameters": [
+          {
+            "name": "operation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "cliBearer": []
+          },
+          {
+            "browserSession": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Operation not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/operations/{operation_id}/cancel": {
+      "post": {
+        "operationId": "post_api_v1_operations_operation_id_cancel",
+        "summary": "Cancel an exact operation",
+        "parameters": [
+          {
+            "name": "operation_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": false,
+            "description": "Required for browser sessions and must match the configured manager origin.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "cliBearer": []
+          },
+          {
+            "browserSession": [],
+            "csrfHeader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Browser security check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Operation not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "description": "A terminal operation is returned unchanged."
+      }
+    },
+    "/api/v1/credentials": {
+      "put": {
+        "operationId": "put_api_v1_credentials",
+        "summary": "Synchronize Nitro tokens (never returned)",
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": false,
+            "description": "Required for browser sessions and must match the configured manager origin.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "cliBearer": []
+          },
+          {
+            "browserSession": [],
+            "csrfHeader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "synchronized": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "synchronized"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Browser security check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "JSON request exceeds 64 KiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Credentials"
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_api_v1_credentials",
+        "summary": "Remove manager Nitro credentials only",
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": false,
+            "description": "Required for browser sessions and must match the configured manager origin.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "cliBearer": []
+          },
+          {
+            "browserSession": [],
+            "csrfHeader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "synchronized": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "synchronized"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Browser security check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/login": {
+      "post": {
+        "operationId": "post_api_v1_login",
+        "summary": "Connect a Nitro account",
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": false,
+            "description": "Required for browser sessions and must match the configured manager origin.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "cliBearer": []
+          },
+          {
+            "browserSession": [],
+            "csrfHeader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "authenticated": {
+                      "type": "boolean"
+                    },
+                    "username": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "authenticated",
+                    "username"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Manager authentication required or Nitro login refused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Browser security check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Nitro login unavailable or returned unusable credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "JSON request exceeds 64 KiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Login"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/logout": {
+      "post": {
+        "operationId": "post_api_v1_logout",
+        "summary": "Expire the requesting LAN browser session only",
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": true,
+            "description": "Required for browser sessions and must match the configured manager origin.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "browserSession": [],
+            "csrfHeader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "logged_out": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "logged_out"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not a LAN browser session or browser security check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/legacy-adoptions": {
+      "post": {
+        "operationId": "post_api_v1_legacy_adoptions",
+        "summary": "Register sanitized legacy migration manifests",
+        "parameters": [
+          {
+            "name": "Origin",
+            "in": "header",
+            "required": false,
+            "description": "Required for browser sessions and must match the configured manager origin.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "cliBearer": []
+          },
+          {
+            "browserSession": [],
+            "csrfHeader": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "adopted": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 500
+                    }
+                  },
+                  "required": [
+                    "adopted"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid Host or request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Manager error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Browser security check failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "JSON request exceeds 64 KiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "description": "Invalid entries are skipped; the count is of records stored, not migrated workspaces.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "manifests": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/Adoption"
+                    },
+                    "maxItems": 500
+                  }
+                },
+                "required": [
+                  "manifests"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "stage": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "logs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 40
+          }
+        },
+        "required": [
+          "type",
+          "message",
+          "stage",
+          "logs"
+        ]
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/Error"
+          }
+        },
+        "required": [
+          "error"
+        ]
+      },
+      "Info": {
+        "type": "object",
+        "properties": {
+          "identity": {
+            "type": "string",
+            "const": "naij-play-manager"
+          },
+          "manager_version": {
+            "type": "string",
+            "const": "3.2.0"
+          },
+          "api_version": {
+            "type": "integer",
+            "const": 1
+          },
+          "minimum_cli_version": {
+            "type": "string",
+            "const": "3.0.0"
+          },
+          "base_path": {
+            "type": "string",
+            "const": "/nitro"
+          }
+        },
+        "required": [
+          "identity",
+          "manager_version",
+          "api_version",
+          "minimum_cli_version",
+          "base_path"
+        ]
+      },
+      "Health": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "healthy",
+              "unhealthy"
+            ]
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "Image": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "missing",
+              "pulling",
+              "ready",
+              "error"
+            ]
+          },
+          "fallback": {
+            "type": "boolean"
+          },
+          "fallback_source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "state"
+        ]
+      },
+      "Images": {
+        "type": "object",
+        "properties": {
+          "notebook": {
+            "$ref": "#/components/schemas/Image"
+          },
+          "proxy": {
+            "$ref": "#/components/schemas/Image"
+          }
+        },
+        "required": [
+          "notebook",
+          "proxy"
+        ]
+      },
+      "Competition": {
+        "type": "object",
+        "properties": {
+          "reference": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+            "description": "Canonical org/competition reference; reserved slugs are not accepted."
+          },
+          "organization": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+          },
+          "competition": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+          },
+          "title": {
+            "type": "string"
+          },
+          "workspace_state": {
+            "type": "string",
+            "enum": [
+              "missing",
+              "ready",
+              "running",
+              "stopped",
+              "error"
+            ]
+          },
+          "image_state": {
+            "type": "string",
+            "enum": [
+              "missing",
+              "pulling",
+              "ready",
+              "error"
+            ]
+          },
+          "service_health": {
+            "type": "string",
+            "enum": [
+              "unknown",
+              "starting",
+              "healthy",
+              "unhealthy",
+              "stopped"
+            ]
+          },
+          "containers": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "jupyter_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "proxy_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "images": {
+            "$ref": "#/components/schemas/Images"
+          },
+          "image_fallback": {
+            "type": "boolean"
+          },
+          "operation": {
+            "$ref": "#/components/schemas/OperationSnapshot"
+          },
+          "explicit_stopped": {
+            "type": "boolean"
+          },
+          "updated_at": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
+          }
+        },
+        "required": [
+          "reference"
+        ]
+      },
+      "Event": {
+        "type": "object",
+        "properties": {
+          "sequence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "validating",
+              "pulling",
+              "preparing",
+              "applying",
+              "verifying",
+              "complete",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
+          }
+        },
+        "required": [
+          "sequence",
+          "stage",
+          "message",
+          "created_at"
+        ]
+      },
+      "OperationSnapshot": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "competition": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+            "description": "Canonical org/competition reference; reserved slugs are not accepted."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "delete-container",
+              "delete-image",
+              "delete-workspace",
+              "play",
+              "pull",
+              "recreate",
+              "restart",
+              "start",
+              "stop"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "complete",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "validating",
+              "pulling",
+              "preparing",
+              "applying",
+              "verifying",
+              "complete",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
+          },
+          "updated_at": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
+          },
+          "options": {
+            "type": "object"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Competition"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Error"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "competition",
+          "action",
+          "status",
+          "stage",
+          "message",
+          "created_at",
+          "updated_at",
+          "options",
+          "result",
+          "error"
+        ]
+      },
+      "Operation": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "competition": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+            "description": "Canonical org/competition reference; reserved slugs are not accepted."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "delete-container",
+              "delete-image",
+              "delete-workspace",
+              "play",
+              "pull",
+              "recreate",
+              "restart",
+              "start",
+              "stop"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "complete",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "validating",
+              "pulling",
+              "preparing",
+              "applying",
+              "verifying",
+              "complete",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
+          },
+          "updated_at": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
+          },
+          "options": {
+            "type": "object"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Competition"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Error"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "competition",
+          "action",
+          "status",
+          "stage",
+          "message",
+          "created_at",
+          "updated_at",
+          "options",
+          "result",
+          "error",
+          "events"
+        ]
+      },
+      "OperationFailure": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 2048
+          }
+        },
+        "required": [
+          "type",
+          "message"
+        ],
+        "additionalProperties": false
+      },
+      "OperationSummary": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "competition": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+            "description": "Canonical org/competition reference; reserved slugs are not accepted."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "delete-container",
+              "delete-image",
+              "delete-workspace",
+              "play",
+              "pull",
+              "recreate",
+              "restart",
+              "start",
+              "stop"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "complete",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "validating",
+              "pulling",
+              "preparing",
+              "applying",
+              "verifying",
+              "complete",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "created_at": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
+          },
+          "updated_at": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
+          },
+          "started_at": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Time of the first running stage event, or null if never started."
+          },
+          "finished_at": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Time of the terminal update, or null while queued or running."
+          },
+          "duration": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Elapsed seconds since start, frozen at finish; zero if never started."
+          },
+          "failure": {
+            "$ref": "#/components/schemas/OperationFailure"
+          }
+        },
+        "required": [
+          "id",
+          "competition",
+          "action",
+          "status",
+          "stage",
+          "message",
+          "created_at",
+          "updated_at",
+          "started_at",
+          "finished_at",
+          "duration"
+        ],
+        "additionalProperties": false
+      },
+      "OperationsPage": {
+        "type": "object",
+        "properties": {
+          "operations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OperationSummary"
+            },
+            "maxItems": 200
+          },
+          "next_offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 100000,
+            "description": "Offset of the next page, or null when no further page is available."
+          }
+        },
+        "required": [
+          "operations",
+          "next_offset"
+        ],
+        "additionalProperties": false
+      },
+      "ActionOptions": {
+        "type": "object",
+        "properties": {
+          "gpu": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Null or omitted selects GPU automatically."
+          },
+          "pull": {
+            "type": "string",
+            "enum": [
+              "always",
+              "missing",
+              "never"
+            ],
+            "default": "missing"
+          },
+          "wait_timeout": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 120
+          },
+          "force": {
+            "type": "boolean"
+          },
+          "confirm_ref": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+            "description": "Canonical org/competition reference; reserved slugs are not accepted."
+          }
+        }
+      },
+      "Accepted": {
+        "type": "object",
+        "properties": {
+          "operation_id": {
+            "type": "string"
+          },
+          "operation": {
+            "$ref": "#/components/schemas/OperationSnapshot"
+          }
+        },
+        "required": [
+          "operation_id",
+          "operation"
+        ]
+      },
+      "Credentials": {
+        "type": "object",
+        "properties": {
+          "access_token": {
+            "type": "string",
+            "minLength": 1,
+            "writeOnly": true
+          },
+          "refresh_token": {
+            "type": "string",
+            "minLength": 1,
+            "writeOnly": true
+          },
+          "username": {
+            "type": "string"
+          },
+          "access_token_exp": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Unix time in seconds."
+          },
+          "refresh_token_exp": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Unix time in seconds."
+          },
+          "api_base_url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "access_token",
+          "refresh_token"
+        ]
+      },
+      "Login": {
+        "type": "object",
+        "properties": {
+          "username": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "password": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "username",
+          "password"
+        ]
+      },
+      "Adoption": {
+        "type": "object",
+        "properties": {
+          "organization": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+          },
+          "competition": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+          },
+          "reference": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+            "description": "Canonical org/competition reference; reserved slugs are not accepted."
+          },
+          "project": {
+            "type": "string"
+          },
+          "container_id": {
+            "type": "string"
+          },
+          "running": {
+            "type": "boolean"
+          },
+          "workspace_kind": {
+            "type": "string",
+            "enum": [
+              "container-layer",
+              "volume"
+            ]
+          },
+          "workspace_volume": {
+            "type": "string"
+          },
+          "notebook_image": {
+            "type": "string"
+          },
+          "proxy_image": {
+            "type": "string"
+          },
+          "verified": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "organization",
+          "competition"
+        ]
+      },
+      "SSEEvent": {
+        "type": "object",
+        "properties": {
+          "event": {
+            "type": "string",
+            "enum": [
+              "sync",
+              "refresh"
+            ]
+          },
+          "data": {
+            "type": "object",
+            "maxProperties": 0
+          },
+          "retry": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Reconnect delay in milliseconds, sent at connection start."
+          }
+        },
+        "required": [
+          "event",
+          "data"
+        ],
+        "additionalProperties": false
+      },
+      "LogLine": {
+        "type": "object",
+        "properties": {
+          "line": {
+            "type": "string",
+            "maxLength": 8192
+          },
+          "tail_count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 200,
+            "description": "Optional on the first record only. Number of initial snapshot lines, including the first record if positive. Zero means the first record is live."
+          }
+        },
+        "required": [
+          "line"
+        ]
+      }
+    },
+    "securitySchemes": {
+      "cliBearer": {
+        "type": "http",
+        "scheme": "bearer"
+      },
+      "browserSession": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "naij_manager_session"
+      },
+      "csrfHeader": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-CSRF-Token"
+      }
+    }
+  }
+}

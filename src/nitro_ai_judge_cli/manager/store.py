@@ -11,6 +11,12 @@ import time
 from typing import Any, Iterator
 
 
+HISTORY_PAGE_LIMIT = 200
+HISTORY_MAX_OFFSET = 100000
+HISTORY_MESSAGE_LIMIT = 2048
+HISTORY_FAILURE_TYPE_LIMIT = 128
+
+
 class ManagerStore:
     def __init__(self, path: str) -> None:
         os.makedirs(os.path.dirname(os.path.abspath(path)), mode=0o700, exist_ok=True)
@@ -47,6 +53,8 @@ class ManagerStore:
                 );
                 CREATE INDEX IF NOT EXISTS operation_competition_status
                     ON operations(competition_key, status);
+                CREATE INDEX IF NOT EXISTS operation_history_order
+                    ON operations(created_at DESC, id DESC);
                 CREATE TABLE IF NOT EXISTS operation_events (
                     operation_id TEXT NOT NULL,
                     sequence INTEGER NOT NULL,
@@ -276,6 +284,77 @@ class ManagerStore:
                 """,
                 (status, stage, message, json.dumps(error), now, operation_id),
             )
+
+    def operations(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        competition: str | None = None,
+        status: str | None = None,
+        action: str | None = None,
+        include_extra: bool = False,
+    ) -> list[dict[str, Any]]:
+        count = max(1, min(int(limit), HISTORY_PAGE_LIMIT)) + int(include_extra)
+        filters, values = [], []
+        for column, value in (("competition_key", competition), ("status", status), ("action", action)):
+            if value is not None:
+                filters.append(f"{column}=?")
+                values.append(value)
+        where = "WHERE " + " AND ".join(filters) if filters else ""
+        # fail() can record a terminal event with the running stage that failed.
+        # When that happens, the final event is not evidence that the operation ran.
+        with self.lock:
+            rows = self.connection.execute(
+                f"""
+                SELECT id, competition_key AS competition, action, status, stage,
+                    substr(message, 1, ?) AS message, created_at, updated_at,
+                    (SELECT e.created_at FROM operation_events AS e
+                     WHERE e.operation_id=o.id
+                       AND e.stage NOT IN ('queued', 'complete', 'failed', 'cancelled', 'interrupted')
+                       AND (o.status IN ('queued', 'running') OR e.stage<>o.stage OR e.sequence < (
+                           SELECT MAX(sequence) FROM operation_events WHERE operation_id=o.id
+                       ))
+                     ORDER BY e.sequence LIMIT 1) AS started_at,
+                    CASE WHEN json_type(error, '$.type')='text'
+                        THEN substr(json_extract(error, '$.type'), 1, ?) END AS failure_type,
+                    CASE WHEN json_type(error, '$.message')='text'
+                        THEN substr(json_extract(error, '$.message'), 1, ?) END AS failure_message
+                FROM operations AS o
+                {where}
+                ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
+                """,
+                (HISTORY_MESSAGE_LIMIT, HISTORY_FAILURE_TYPE_LIMIT, HISTORY_MESSAGE_LIMIT,
+                 *values, count, max(0, int(offset))),
+            ).fetchall()
+        result = []
+        now = None
+        for row in rows:
+            item = dict(row)
+            failure_type = item.pop("failure_type")
+            failure_message = item.pop("failure_message")
+            started_at = item["started_at"]
+            finished_at = None
+            duration = 0.0
+            status = item["status"]
+            if status not in {"queued", "running"}:
+                finished_at = item["updated_at"]
+                if status != "complete":
+                    item["failure"] = {
+                        "type": failure_type or "operation_failed",
+                        "message": failure_message or "Operation failed",
+                    }
+            if started_at is not None:
+                end = finished_at
+                if end is None:
+                    if now is None:
+                        now = time.time()
+                    end = now
+                duration = max(0.0, end - started_at)
+            item["finished_at"] = finished_at
+            item["duration"] = duration
+            result.append(item)
+        return result
 
     def operation(self, operation_id: str) -> dict[str, Any] | None:
         with self.lock:

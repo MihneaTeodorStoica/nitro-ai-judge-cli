@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import unittest
@@ -14,7 +15,9 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from nitro_ai_judge_cli import contests  # noqa: E402
+from nitro_ai_judge_cli import api, config, contests  # noqa: E402
+from nitro_ai_judge_cli.transfers import receive  # noqa: E402
+from tests.test_api import _Response  # noqa: E402
 
 
 COOKIES = ("clearance", "session")
@@ -22,6 +25,11 @@ BEARER = "access-token"
 
 
 class ContestRequestTests(unittest.TestCase):
+    def setUp(self) -> None:
+        runtime = patch.object(config, "_runtime", config.RuntimeConfig(config.DEFAULT_API_BASE_URL, False))
+        runtime.start()
+        self.addCleanup(runtime.stop)
+
     def test_competitions_use_api_first_with_exact_params(self) -> None:
         response = {"competitions": [{"competitionSlug": "one"}], "lastPage": "3"}
         with (
@@ -43,7 +51,7 @@ class ContestRequestTests(unittest.TestCase):
         )
         site_request.assert_not_called()
 
-    def test_competitions_fall_back_to_site_after_api_failure(self) -> None:
+    def test_competitions_fall_back_to_site_after_unsupported_default_route(self) -> None:
         events: list[str] = []
         fallback = {
             "routes/competitions/index": {
@@ -98,6 +106,26 @@ class ContestRequestTests(unittest.TestCase):
                 all_pages=True,
             )
         self.assertEqual(items, [{"page": 1}, {"page": 2}, {"page": 3}])
+
+    def test_upstream_pagination_header_ends_full_final_page(self) -> None:
+        pages = [
+            [{"organizationSlug": "org", "competitionSlug": "first"}],
+            [{"organizationSlug": "org", "competitionSlug": "second"}],
+        ]
+        with (
+            patch.object(contests, "api_request_text", side_effect=[
+                (200, json.dumps(page), {"X-Pagination-PageCount": "2"})
+                for page in pages
+            ]) as api_request,
+            patch.object(contests, "request_text") as site,
+        ):
+            items = contests.load_competitions(
+                COOKIES, BEARER, page=None, page_size=1, featured=None, all_pages=True,
+            )
+
+        self.assertEqual(items, [*pages[0], *pages[1]])
+        self.assertEqual([call.kwargs["params"]["page"] for call in api_request.call_args_list], [1, 2])
+        site.assert_not_called()
 
     def test_competition_pagination_is_capped_and_stops_on_repeated_pages(self) -> None:
         requested: list[int] = []
@@ -192,19 +220,75 @@ class ContestRequestTests(unittest.TestCase):
             path="/competitions/org/contest.data", cookies=COOKIES
         )
 
+    def test_api_task_list_keeps_backend_id_separate_from_display_number(self) -> None:
+        tasks = [{"id": 73, "title": "First"}, {"id": 49, "title": "Second"}]
+        with (
+            patch.object(contests, "api_request_text", return_value=(200, json.dumps(tasks), {})) as api_request,
+            patch.object(contests, "request_text") as site,
+        ):
+            result = contests.load_tasks(COOKIES, BEARER, "org", "contest")
+
+        self.assertEqual(result, tasks)
+        self.assertEqual(contests.find_task(result, "1")["id"], 73)
+        self.assertEqual(contests.task_number(result, "73"), "1")
+        api_request.assert_called_once_with(path="/organization/org/competition/contest/tasks", bearer=BEARER)
+        site.assert_not_called()
+
+    def test_authoritative_api_does_not_attempt_public_fallback(self) -> None:
+        loaders = {
+            "competitions": lambda: contests.load_competitions_page(
+                COOKIES, BEARER, page=1, page_size=20, featured=True,
+            ),
+            "tasks": lambda: contests.load_tasks(COOKIES, BEARER, "org", "contest"),
+            "task": lambda: contests.load_task_view(COOKIES, BEARER, "org", "contest", "73"),
+        }
+        default = config.RuntimeConfig(config.DEFAULT_API_BASE_URL, False)
+        cases = [
+            (default, 0, "transport failure"),
+            (default, 200, '<html>wrong response</html>'),
+            (default, 200, '{"message":"unexpected payload"}'),
+            (default, 401, "sign in first"),
+            (default, 403, "permission denied"),
+            (default, 500, "server failure"),
+            (config.RuntimeConfig("https://custom.invalid/api", False), 404, "absent"),
+            (config.RuntimeConfig(f"{config.DEFAULT_API_BASE_URL}/other", False), 405, "absent"),
+            (config.RuntimeConfig(config.DEFAULT_API_BASE_URL, True), 404, "absent"),
+            (config.RuntimeConfig(config.DEFAULT_API_BASE_URL, False, api_source="PROXY_URL"), 405, "absent"),
+        ]
+        for kind, load in loaders.items():
+            for runtime, status, body in cases:
+                with (
+                    self.subTest(kind=kind, runtime=runtime, status=status, body=body),
+                    patch.object(config, "_runtime", runtime),
+                    patch.object(contests, "api_request_text", return_value=(status, body, {})) as api_request,
+                    patch.object(contests, "request_text") as site,
+                    self.assertRaisesRegex(RuntimeError, "Unexpected" if status == 200 else f"HTTP {status}"),
+                ):
+                    load()
+                api_request.assert_called_once()
+                site.assert_not_called()
+
     def test_task_view_uses_api_first_and_site_fallback(self) -> None:
+        task = {
+            "id": 73,
+            "title": "API",
+            "statement": "# Task statement",
+            "hasPreJudgingScript": True,
+            "publishTestDataDuringCompetition": False,
+            "finalSubmissionLimit": 2,
+        }
         with (
             patch.object(
                 contests,
                 "api_request_text",
-                return_value=(200, '{"task":{"id":"7","title":"API"}}', {}),
+                return_value=(200, json.dumps(task), {}),
             ) as api_request,
             patch.object(contests, "request_text") as site_request,
         ):
-            result = contests.load_task_view(COOKIES, BEARER, "org", "contest", "7")
-        self.assertEqual(result["task"]["title"], "API")
+            result = contests.load_task_view(COOKIES, BEARER, "org", "contest", "73")
+        self.assertEqual(result["task"], task)
         api_request.assert_called_once_with(
-            path="/organization/org/competition/contest/task/7", bearer=BEARER
+            path="/organization/org/competition/contest/task/73", bearer=BEARER
         )
         site_request.assert_not_called()
 
@@ -212,7 +296,7 @@ class ContestRequestTests(unittest.TestCase):
             "routes/task/layout": {"data": {"task": {"id": "7", "title": "Site"}}}
         }
         with (
-            patch.object(contests, "api_request_text", return_value=(404, "", {})),
+            patch.object(contests, "api_request_text", return_value=(405, "", {})),
             patch.object(
                 contests, "request_text", return_value=(200, json.dumps(fallback), {})
             ) as site_request,
@@ -225,7 +309,12 @@ class ContestRequestTests(unittest.TestCase):
 
 
 class TaskFileTests(unittest.TestCase):
-    def test_discovered_download_link_bypasses_api_and_preserves_query(self) -> None:
+    def setUp(self) -> None:
+        runtime = patch.object(config, "_runtime", config.RuntimeConfig(config.DEFAULT_API_BASE_URL, False))
+        runtime.start()
+        self.addCleanup(runtime.stop)
+
+    def test_validated_download_link_after_unsupported_api_preserves_query(self) -> None:
         link = "https://judge.nitro-ai.org/competitions/org/contest/7/train_data/download?token=x"
         with (
             patch.object(
@@ -233,7 +322,7 @@ class TaskFileTests(unittest.TestCase):
                 "request",
                 return_value=(200, b"csv", {"Content-Type": "text/csv"}),
             ) as site,
-            patch.object(contests, "api_request_bytes") as api_request,
+            patch.object(contests, "api_request_bytes", return_value=(405, b"", {})) as api_request,
         ):
             result = contests.download_task_file(
                 COOKIES,
@@ -250,41 +339,70 @@ class TaskFileTests(unittest.TestCase):
             cookies=COOKIES,
             timeout=180,
         )
-        api_request.assert_not_called()
-
-    def test_download_uses_api_binary_then_site_when_api_returns_html(self) -> None:
-        with (
-            patch.object(
-                contests,
-                "api_request_bytes",
-                return_value=(
-                    200,
-                    b"<!doctype html><title>fallback</title>",
-                    {"Content-Type": "text/html"},
-                ),
-            ) as api_request,
-            patch.object(
-                contests,
-                "request",
-                return_value=(200, b"PK\x03\x04data", {"Content-Type": "application/zip"}),
-            ) as site_request,
-        ):
-            result = contests.download_task_file(
-                COOKIES, BEARER, "org", "contest", "7", "train_data"
-            )
-
-        self.assertEqual(result[1], b"PK\x03\x04data")
         api_request.assert_called_once_with(
             path="/organization/org/competition/contest/task/7/file",
             bearer=BEARER,
             params={"file_category": "train_data"},
             timeout=180,
         )
-        site_request.assert_called_once_with(
-            path="/competitions/org/contest/7/train_data/download",
-            cookies=COOKIES,
-            timeout=180,
-        )
+
+    def test_download_never_uses_public_fallback_for_html_error_or_specific_missing_file(self) -> None:
+        for response in (
+            (200, b"<!doctype html><title>error</title>", {"Content-Type": "text/html"}),
+            (403, b"Restricted", {}),
+            (404, b'{"message":"File train_data does not exist"}', {}),
+            (502, b"Bad Gateway", {}),
+        ):
+            with (
+                self.subTest(response=response),
+                patch.object(contests, "api_request_bytes", return_value=response) as api_request,
+                patch.object(contests, "request") as site_request,
+                patch.object(contests, "request_text") as site_page,
+            ):
+                result = contests.download_task_file(
+                    COOKIES, BEARER, "org", "contest", "7", "train_data"
+                )
+                self.assertEqual(result, response)
+                api_request.assert_called_once()
+                site_request.assert_not_called()
+                site_page.assert_not_called()
+
+    def test_proxy_uses_file_content_then_older_scoped_api_for_unsupported_route(self) -> None:
+        proxy = config.RuntimeConfig("https://proxy.example.test", True)
+        success = (200, b"data", {})
+        for responses in ([success], [(404, b'{"message":"Cannot GET /task/7/file-content"}', {}), success]):
+            with (
+                self.subTest(responses=responses),
+                patch.object(config, "_runtime", proxy),
+                patch.object(contests, "api_request_bytes", side_effect=responses) as api_request,
+                patch.object(contests, "request") as site_request,
+                patch.object(contests, "request_text") as site_page,
+            ):
+                self.assertEqual(
+                    contests.download_task_file(COOKIES, BEARER, "org", "contest", "7", "train_data"),
+                    success,
+                )
+                self.assertEqual(
+                    [item.kwargs["path"] for item in api_request.call_args_list],
+                    ["/task/7/file-content", "/organization/org/competition/contest/task/7/file"][:len(responses)],
+                )
+                site_request.assert_not_called()
+                site_page.assert_not_called()
+
+    def test_unsupported_direct_route_cannot_download_unvalidated_public_link(self) -> None:
+        response = (405, b"Method Not Allowed", {})
+        with (
+            patch.object(contests, "api_request_bytes", return_value=response),
+            patch.object(contests, "request") as site_request,
+            patch.object(contests, "request_text", return_value=(
+                200, '<a href="/competitions/org/contest/8/train_data/download">Train data</a>', {}
+            )),
+        ):
+            self.assertEqual(
+                contests.download_task_file(COOKIES, BEARER, "org", "contest", "7", "train_data"),
+                response,
+            )
+        site_request.assert_not_called()
 
     def test_download_returns_api_binary_without_site_fallback(self) -> None:
         with (
@@ -300,6 +418,14 @@ class TaskFileTests(unittest.TestCase):
             )
         self.assertEqual((status, body), (200, b"a,b\n"))
         site_request.assert_not_called()
+
+    @staticmethod
+    def _file_response(body, headers, status=200):
+        def download(*_args, output, text_only=False):
+            response_body = receive(io.BytesIO(body), status, headers, output, text_only=text_only)
+            return status, response_body, headers
+
+        return download
 
     def test_task_file_names_cover_server_name_zip_notebook_and_csv(self) -> None:
         self.assertEqual(
@@ -325,20 +451,127 @@ class TaskFileTests(unittest.TestCase):
             contests.task_file_name("sample_output", {"Content-Type": "text/csv"}),
             "sample_output.csv",
         )
+        for filename in ("NUL.csv", "COM¹.zip", "report.txt. ", "report?.csv", "bad\x1bname.csv"):
+            with self.subTest(filename=filename):
+                self.assertEqual(
+                    contests.task_file_name("train_data", {"Content-Disposition": f'attachment; filename="{filename}"'}),
+                    "train_data",
+                )
+
+    def test_stream_task_file_writes_text_and_binary_bytes_without_files(self) -> None:
+        class Stdout:
+            def __init__(self) -> None:
+                self.buffer = io.BytesIO()
+
+            def isatty(self) -> bool:
+                return False
+
+        raw_statement = "\n    Résoudre le problème.\n\n".encode()
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as zipped:
+            zipped.writestr("must-not-extract.txt", b"archive contents")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(contests, "task_statement_markdown", return_value=raw_statement),
+            patch.object(
+                contests, "download_task_file",
+                side_effect=self._file_response(archive.getvalue(), {"Content-Type": "application/zip"}),
+            ),
+        ):
+            for category, expected in (("statement", raw_statement), ("train_data", archive.getvalue())):
+                with self.subTest(category=category):
+                    stdout = Stdout()
+                    result = contests.cmd_download_data(
+                        COOKIES, BEARER, "org", "contest", "7",
+                        categories=[category], output_dir=directory, output_path="-",
+                        force=False, stdout=stdout,
+                    )
+                    self.assertEqual(result, 0)
+                    self.assertEqual(stdout.buffer.getvalue(), expected)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_stream_task_file_requires_one_category_and_allows_only_text_on_terminal(self) -> None:
+        class Terminal:
+            def __init__(self) -> None:
+                self.buffer = io.BytesIO()
+
+            def isatty(self) -> bool:
+                return True
+
+        with self.assertRaisesRegex(RuntimeError, "exactly one"):
+            contests.stream_task_file(
+                COOKIES, BEARER, "org", "contest", "7", categories=None
+            )
+        for content_type, force, expected in (
+            ("application/octet-stream", False, 1),
+            ("application/octet-stream", True, 0),
+            ("text/csv; charset=utf-8", False, 0),
+            ("", False, 1),
+        ):
+            with self.subTest(content_type=content_type, force=force):
+                stdout, stderr = Terminal(), io.StringIO()
+                body = b"id,value\n1,2\n"
+                with (
+                    patch.object(
+                        contests, "download_task_file",
+                        side_effect=self._file_response(body, {"Content-Type": content_type}),
+                    ),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    result = contests.cmd_download_data(
+                        COOKIES, BEARER, "org", "contest", "7", categories=["train_data"],
+                        output_dir=".", output_path="-", force=force, stdout=stdout,
+                    )
+                self.assertEqual(result, expected)
+                self.assertEqual(stdout.buffer.getvalue(), b"" if expected else body)
+                if expected:
+                    self.assertIn("interactive terminal", stderr.getvalue())
+
+        terminal = Terminal()
+        with patch.object(contests, "task_statement_markdown", return_value=b"plain statement\n"):
+            contests.stream_task_file(
+                COOKIES, BEARER, "org", "contest", "7",
+                categories=["statement"], stdout=terminal,
+            )
+        self.assertEqual(terminal.buffer.getvalue(), b"plain statement\n")
+
+    def test_stdout_download_http_errors_are_only_written_to_stderr(self) -> None:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch.object(
+                contests,
+                "stream_task_file",
+                side_effect=RuntimeError("Could not download train_data: HTTP 404: missing"),
+            ),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            result = contests.cmd_download_data(
+                COOKIES,
+                BEARER,
+                "org",
+                "contest",
+                "7",
+                categories=["train_data"],
+                output_dir=".",
+                output_path="-",
+                force=False,
+            )
+
+        self.assertEqual(result, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("HTTP 404", stderr.getvalue())
 
     def test_download_data_writes_file_and_always_cleans_spinner(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             stop = object()
             thread = object()
             with (
-                patch.object(contests, "load_task_file_links", return_value={}),
                 patch.object(
-                    contests,
-                    "download_task_file",
-                    return_value=(
-                        200,
-                        b"a,b\n1,2\n",
-                        {"Content-Disposition": 'attachment; filename="training.csv"'},
+                    contests, "download_task_file",
+                    side_effect=self._file_response(
+                        b"a,b\n1,2\n", {"Content-Disposition": 'attachment; filename="training.csv"'},
                     ),
                 ),
                 patch.object(contests, "_start_spinner", return_value=(stop, thread)),
@@ -369,14 +602,10 @@ class TaskFileTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             with (
-                patch.object(contests, "load_task_file_links", return_value={}),
                 patch.object(
-                    contests,
-                    "download_task_file",
-                    return_value=(
-                        200,
-                        archive.getvalue(),
-                        {"Content-Disposition": 'attachment; filename="training.zip"'},
+                    contests, "download_task_file",
+                    side_effect=self._file_response(
+                        archive.getvalue(), {"Content-Disposition": 'attachment; filename="training.zip"'},
                     ),
                 ),
                 patch.object(contests, "_start_spinner", return_value=(object(), object())),
@@ -411,14 +640,10 @@ class TaskFileTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             with (
-                patch.object(contests, "load_task_file_links", return_value={}),
                 patch.object(
-                    contests,
-                    "download_task_file",
-                    return_value=(
-                        200,
-                        archive.getvalue(),
-                        {"Content-Disposition": 'attachment; filename="training.zip"'},
+                    contests, "download_task_file",
+                    side_effect=self._file_response(
+                        archive.getvalue(), {"Content-Disposition": 'attachment; filename="training.zip"'},
                     ),
                 ),
                 patch.object(contests, "ZIP_BOMB_MAX_UNCOMPRESSED_BYTES", 1024),
@@ -439,6 +664,76 @@ class TaskFileTests(unittest.TestCase):
             self.assertFalse(Path(directory, "large.csv").exists())
             self.assertIn("Possible zip bomb detected", result[0]["warning"])
 
+    def test_truncated_download_keeps_existing_file_and_cleans_stage(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory, "existing.csv")
+            target.write_bytes(b"old contents")
+            response = _Response(200, b"partial", {"Content-Length": "50"})
+            with (
+                patch.object(api, "_open_once", return_value=response),
+                self.assertRaisesRegex(RuntimeError, "Content-Length mismatch"),
+            ):
+                contests.download_task_data(
+                    COOKIES, BEARER, "org", "contest", "7", categories=["train_data"],
+                    output_path=str(target), force=True, show_progress=False,
+                )
+            self.assertEqual(target.read_bytes(), b"old contents")
+            self.assertEqual(list(Path(directory).iterdir()), [target])
+
+    def test_batch_disambiguates_case_insensitive_names_and_reports_refusals(self) -> None:
+        def response(name, body):
+            return _Response(200, body, {"Content-Disposition": f'attachment; filename="{name}"'})
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(api, "_open_once", side_effect=[
+                response("Report.csv", b"first category"),
+                response("report.CSV", b"second category"),
+                _Response(403, b"not available"),
+            ]),
+        ):
+            results = contests.download_task_data(
+                COOKIES, BEARER, "org", "contest", "7",
+                categories=["train_data", "test_data", "sample_output"],
+                output_dir=directory, force=True, show_progress=False,
+            )
+            first, second, refused = results
+            first_path, second_path = Path(first["path"]), Path(second["path"])
+            self.assertNotEqual(first_path.name.casefold(), second_path.name.casefold())
+            self.assertEqual(first_path.read_bytes(), b"first category")
+            self.assertEqual(second_path.read_bytes(), b"second category")
+            self.assertEqual(set(Path(directory).iterdir()), {first_path, second_path})
+            self.assertIsNone(refused["path"])
+            self.assertIn("HTTP 403", refused["warning"])
+
+    def test_unsafe_zip_member_keeps_archive_without_publishing_other_members(self) -> None:
+        symlink = zipfile.ZipInfo("subdir/link")
+        symlink.create_system = 3
+        symlink.external_attr = (stat.S_IFLNK | 0o777) << 16
+        # ZipInfo's constructor normalizes the host separator on Windows.
+        backslash = zipfile.ZipInfo("subdir/outside.txt")
+        backslash.filename = "subdir\\outside.txt"
+        for member in ("../outside.txt", "subdir/CON.txt", backslash, "Safe.csv", "data.zip", symlink):
+            with self.subTest(member=member), tempfile.TemporaryDirectory() as directory:
+                archive = io.BytesIO()
+                with zipfile.ZipFile(archive, "w") as zipped:
+                    zipped.writestr("safe.csv", b"do not publish")
+                    zipped.writestr(member, b"unsafe")
+                with patch.object(
+                    contests, "download_task_file",
+                    side_effect=self._file_response(
+                        archive.getvalue(), {"Content-Disposition": 'attachment; filename="data.zip"'},
+                    ),
+                ):
+                    result, = contests.download_task_data(
+                        COOKIES, BEARER, "org", "contest", "7", categories=["train_data"],
+                        output_dir=directory, force=True, show_progress=False,
+                    )
+                target = Path(result["path"])
+                self.assertEqual(target.read_bytes(), archive.getvalue())
+                self.assertEqual(list(Path(directory).iterdir()), [target])
+                self.assertIn("extraction skipped", result["warning"])
+
     def test_output_constraints_and_overwrite_protection(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory, "result.csv")
@@ -451,6 +746,13 @@ class TaskFileTests(unittest.TestCase):
                 b"new", {}, "train_data", str(target), directory, force=True
             )
             self.assertEqual(target.read_bytes(), b"new")
+
+            with self.assertRaisesRegex(ValueError, "Unsafe output filename"):
+                contests.download_task_data(
+                    COOKIES, BEARER, "org", "contest", "7", categories=["train_data"],
+                    output_path=str(Path(directory, "subdir", "LPT².csv")), show_progress=False,
+                )
+            self.assertFalse(Path(directory, "subdir").exists())
 
             with self.assertRaisesRegex(RuntimeError, "exactly one"):
                 contests.download_task_data(
@@ -471,7 +773,7 @@ class CommandExitTests(unittest.TestCase):
             patch.object(
                 contests,
                 "load_task_file_categories",
-                return_value=["statement", "future_category"],
+                return_value=["statement", "Custom-Data"],
             ) as discover,
             patch.object(
                 contests,
@@ -502,7 +804,7 @@ class CommandExitTests(unittest.TestCase):
         discover.assert_called_once_with(COOKIES, BEARER, "org", "contest", "7")
         self.assertEqual(
             output.getvalue().splitlines(),
-            ["statement\tStatement", "future_category\tFuture category"],
+            ["statement\tStatement", "Custom-Data\tCustom-Data"],
         )
 
     def test_contest_and_task_commands_cache_successful_lists(self) -> None:

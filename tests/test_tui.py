@@ -27,6 +27,33 @@ from textual.widgets import (  # noqa: E402
 from nitro_ai_judge_cli import cli, state, tui  # noqa: E402
 
 
+async def wait_for_ui(condition) -> None:
+    async def ready() -> None:
+        while not condition():
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(ready(), timeout=5)
+
+
+async def click_rendered(pilot, widget) -> None:
+    def target():
+        region = widget.region
+        if not region.width or not region.height:
+            return None
+        point = region.offset + (region.width // 2, region.height // 2)
+        hit = next(iter(widget.screen.get_widgets_at(*point)), None)
+        if hit and widget in hit[0].ancestors_with_self:
+            return point
+        return None
+
+    await wait_for_ui(target)
+    point = target()
+    assert point is not None
+    # The hit can be a child label; assert the resulting action, not Pilot's
+    # exact-widget return value.
+    await pilot.click(offset=point)
+
+
 AUTH_STATE = {
     "access_token": "token",
     "refresh_token": "refresh",
@@ -80,7 +107,13 @@ class FakeManager:
     def wait_operation(
         self, operation_id: str, *, timeout: float = 600, **_options: object
     ) -> dict:
-        return {"status": "complete", "result": dict(PLAY_STATUS)}
+        return {
+            "id": operation_id,
+            "status": "complete",
+            "stage": "complete",
+            "message": "Operation complete",
+            "result": dict(PLAY_STATUS),
+        }
 
     def open_info(self, org: str, competition: str) -> dict:
         return {
@@ -270,6 +303,43 @@ class TUIAuthSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results, ["new-access", "new-access"])
         refresh.assert_called_once()
 
+    async def test_old_request_cannot_refresh_or_retry_as_new_account(self) -> None:
+        session = tui.TUIAuthSession({**AUTH_STATE, "access_token": "old-token"})
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        seen: list[str] = []
+
+        def request(_cookies: tuple[str, str], bearer: str) -> None:
+            seen.append(bearer)
+            loop.call_soon_threadsafe(entered.set)
+            if not release.wait(2):
+                raise TimeoutError("test request did not release")
+            raise tui.AuthenticationRequired("Expired")
+
+        with patch.object(tui, "refresh_saved_tokens") as refresh:
+            old_request = asyncio.create_task(session.call(request))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                session.install({**AUTH_STATE, "username": "different-user"})
+            finally:
+                release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await old_request
+            refresh.assert_not_called()
+        self.assertEqual(seen, ["old-token"])
+
+    async def test_uncertain_mutation_redirect_is_not_replayed(self) -> None:
+        session = tui.TUIAuthSession(AUTH_STATE)
+        with (
+            patch.object(tui, "create_submission", side_effect=tui.AuthenticationRedirect("login")) as submit,
+            patch.object(tui, "refresh_saved_tokens") as refresh,
+        ):
+            with self.assertRaises(tui.AuthenticationRedirect):
+                await session.call(submit, retry_auth_redirect=False)
+            submit.assert_called_once()
+            refresh.assert_not_called()
+
 
 class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
@@ -279,6 +349,7 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
             os.environ,
             {
                 "HOME": str(self.root),
+                "USERPROFILE": str(self.root),
                 "NAIJ_STATE_DIR": str(self.root / "state"),
             },
             clear=True,
@@ -627,12 +698,15 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
         ):
             app = tui.NitroTUI()
             async with app.run_test(size=(120, 30)) as pilot:
-                await app.workers.wait_for_complete()
+                status = app.query_one("#status-line", Static)
+                # Authentication queues a separate live refresh. Do not retain
+                # a cached row that this refresh can replace before Pilot clicks.
+                await wait_for_ui(lambda: str(status.content).endswith("2 contests"))
                 await pilot.pause()
                 contests = app.query_one("#contest-list", ListView)
                 first_contest_item = contests.children[0]
-                self.assertTrue(await pilot.click(contests.children[0]))
-                await app.workers.wait_for_complete()
+                await click_rendered(pilot, first_contest_item)
+                await wait_for_ui(lambda: str(status.content).endswith(f"{len(TASKS)} tasks"))
                 await pilot.pause()
                 tasks = app.query_one("#task-list", ListView)
                 self.assertIs(contests.children[0], first_contest_item)
@@ -640,9 +714,8 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(app.query_one("#task-pane").display)
                 self.assertEqual(app.current_contest, CONTEST)
                 self.assertEqual(app.active_pane, "tasks")
-                self.assertTrue(await pilot.click(tasks.children[1]))
-                await pilot.pause(0.2)
-                self.assertEqual(app.current_task["id"], "backend-9")
+                await click_rendered(pilot, tasks.children[1])
+                await wait_for_ui(lambda: app.current_task and app.current_task["id"] == "backend-9")
 
                 for tab_id, number, view_id in (
                     ("tab-data", 2, "view-data"),
@@ -650,9 +723,8 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                     ("tab-play", 4, "view-play"),
                     ("tab-overview", 1, "view-overview"),
                 ):
-                    self.assertTrue(await pilot.click(f"#{tab_id}"))
-                    await pilot.pause(0.05)
-                    self.assertEqual(app.active_view, number)
+                    await click_rendered(pilot, app.query_one(f"#{tab_id}"))
+                    await wait_for_ui(lambda: app.active_view == number)
                     self.assertEqual(
                         app.query_one("#task-views", ContentSwitcher).current,
                         view_id,
@@ -740,13 +812,9 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 self.assertIsInstance(app.screen, tui.DownloadScreen)
                 await pilot.press("tab")
-                app.screen.query_one("#download-directory", Input).value = str(
-                    self.root
-                )
+                app.screen.query_one("#download-directory", Input).value = "~/downloads"
                 await pilot.press("tab")
-                app.screen.query_one("#download-output", Input).value = str(
-                    destination
-                )
+                app.screen.query_one("#download-output", Input).value = "~/existing.csv"
                 await pilot.press("enter")
                 await pilot.pause(0.1)
                 self.assertIsInstance(app.screen, tui.ConfirmScreen)
@@ -754,6 +822,10 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause(0.2)
 
                 self.assertTrue(download.call_args.kwargs["force"])
+                self.assertEqual(
+                    download.call_args.kwargs["output_dir"], str(self.root / "downloads")
+                )
+                self.assertEqual(download.call_args.kwargs["output_path"], str(destination))
                 self.assertFalse(download.call_args.kwargs["show_progress"])
                 self.assertIn(
                     "Downloaded 1",
@@ -762,9 +834,10 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_submission_form_polls_to_terminal_feedback(self) -> None:
         self.cache_selection()
+        pending = {"id": "new-submission", "state": "In_Queue"}
         complete = {
             "id": "new-submission",
-            "state": "finished",
+            "state": "success",
             "partialTaskScore": 90,
             "verdictMessage": "Accepted",
         }
@@ -774,8 +847,8 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 tui,
                 "create_submission",
                 return_value={"submissionID": "new-submission"},
-            ),
-            patch.object(tui, "load_submission", return_value=complete),
+            ) as create,
+            patch.object(tui, "load_submission", side_effect=[pending, complete]) as load,
             patch.object(tui, "SUBMISSION_POLL_INTERVAL", 0.01),
         ):
             app = tui.NitroTUI()
@@ -784,15 +857,22 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("s")
                 await pilot.pause()
                 self.assertIsInstance(app.screen, tui.SubmitScreen)
-                app.screen.query_one("#submit-output", Input).value = "answer.csv"
+                app.screen.query_one("#submit-output", Input).value = "~/answer.csv"
                 await pilot.press("enter")
-                app.screen.query_one("#submit-source", Input).value = "solution.py"
+                app.screen.query_one("#submit-source", Input).value = "~/solution.py"
                 await pilot.press("enter")
                 app.screen.query_one("#submit-note", Input).value = "note"
                 self.assertTrue(await pilot.click("#submit-confirm"))
                 await pilot.pause(0.3)
 
-                self.assertEqual(app.current_submission["state"], "finished")
+                self.assertEqual(app.current_submission["state"], "success")
+                self.assertEqual(app.current_submission["_mode"], "partial")
+                self.assertEqual([call.kwargs["mode"] for call in load.call_args_list], ["partial", "partial"])
+                self.assertEqual(state.selected_submission(), "new-submission")
+                self.assertEqual(
+                    create.call_args.args[5:7],
+                    (str(self.root / "answer.csv"), str(self.root / "solution.py")),
+                )
                 self.assertIn(
                     "Accepted",
                     str(app.query_one("#submission-detail", Static).content),
@@ -821,13 +901,18 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause(0.2)
                 await pilot.press("s")
                 await pilot.pause()
-                app.screen.query_one("#submit-output", Input).value = "answer.csv"
-                await pilot.press("enter", "enter", "enter")
+                output = self.root / "absolute answer.csv"
+                app.screen.query_one("#submit-output", Input).value = str(output)
+                await pilot.press("enter")
+                app.screen.query_one("#submit-source", Input).value = "relative source.py"
+                await pilot.press("enter", "enter")
                 await pilot.pause(0.3)
 
                 self.assertNotIsInstance(app.screen, tui.SubmitScreen)
                 self.assertEqual(app.current_submission["id"], "keyboard-submission")
-                create.assert_called_once()
+                self.assertEqual(
+                    create.call_args.args[5:7], (str(output), "relative source.py")
+                )
 
     async def test_submissions_view_is_user_only_and_has_new_button(self) -> None:
         self.cache_selection()
@@ -861,18 +946,21 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
         with (
             self.auth_patches(contests=[CONTEST], tasks=TASKS),
             patch.object(tui, "load_submissions", side_effect=load_for_user),
+            patch.object(tui, "load_submission", return_value=own),
         ):
             app = tui.NitroTUI()
             async with app.run_test(size=(110, 32)) as pilot:
-                await pilot.pause(0.2)
+                await wait_for_ui(lambda: app.session.state is not None)
                 await pilot.press("3")
-                await pilot.pause(0.2)
                 rows = app.query_one("#submission-list", ListView)
-                self.assertEqual(len(rows.children), 1)
+                await wait_for_ui(lambda: len(rows.children) == 1)
                 self.assertEqual(app.visible_submissions[0]["id"], "mine")
-                self.assertTrue(await pilot.click("#new-submission"))
-                await pilot.pause()
-                self.assertIsInstance(app.screen, tui.SubmitScreen)
+                app.set_focus(app.query_one("#task-list", ListView), scroll_visible=False)
+                await wait_for_ui(lambda: app.active_pane == "tasks")
+                await click_rendered(pilot, rows.children[0])
+                await wait_for_ui(lambda: state.selected_submission() == "mine" and app.active_pane == "right")
+                await click_rendered(pilot, app.query_one("#new-submission"))
+                await wait_for_ui(lambda: isinstance(app.screen, tui.SubmitScreen))
                 await pilot.press("escape")
 
         self.assertEqual(authors, ["tester", "tester"])

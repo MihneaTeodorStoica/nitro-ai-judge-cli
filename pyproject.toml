@@ -1,14 +1,16 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "nitro-ai-judge-cli"
-version = "3.1.5"
+version = "3.2.0"
 description = "CLI client for judge.nitro-ai.org"
-readme = "README.md"
+dynamic = ["readme"]
+license = "MIT AND OFL-1.1"
+license-files = ["LICENSE", "NOTICE", "LICENSES/*.txt"]
 requires-python = ">=3.10"
-dependencies = ["textual>=8.2,<9"]
+dependencies = ["textual>=8.2,<9", "aiohttp>=3.14.4,<4"]
 authors = [
   { name = "Mihnea-Teodor Stoica" }
 ]
@@ -25,9 +27,6 @@ classifiers = [
   "Topic :: Utilities",
 ]
 
-[project.optional-dependencies]
-manager = ["aiohttp>=3.10,<4"]
-
 [project.urls]
 Homepage = "https://github.com/MihneaTeodorStoica/nitro-ai-judge-cli"
 Repository = "https://github.com/MihneaTeodorStoica/nitro-ai-judge-cli"
@@ -36,6 +35,9 @@ Issues = "https://github.com/MihneaTeodorStoica/nitro-ai-judge-cli/issues"
 [project.scripts]
 naij = "nitro_ai_judge_cli.cli:main"
 nitro-cli = "nitro_ai_judge_cli.cli:legacy_main"
+
+[tool.setuptools.dynamic]
+readme = {file = ["README.md"], content-type = "text/markdown"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
-from .config import DEFAULT_PAGE_SIZE, DEFAULT_SUBMISSION_PAGE_SIZE, TASK_FILE_CATEGORIES
+from .config import DEFAULT_PAGE_SIZE, DEFAULT_SUBMISSION_PAGE_SIZE, MAX_PAGINATION_PAGES, TASK_FILE_CATEGORIES
+from .play_manager_client import OPERATION_STATUSES
+from .play_protocol import ACTION_NAMES
 from .state import load_context, selected_contest, selected_submission, selected_task
 
 
 COMMANDS = (
     "login", "logout", "tui", "contests", "tasks", "task", "download-data", "play", "submit",
     "submissions", "submission", "set-final", "unset-final", "use", "ls",
-    "show", "cache", "completion",
+    "show", "cache", "completion", "doctor",
 )
 SHELL_COMMANDS = (
     "help", "cd", "pwd", "l", "h", "?", "q", "quit", "exit", "..",
@@ -20,15 +22,16 @@ SHELL_COMMANDS = (
 )
 GLOBAL_OPTIONS = ("--api-url", "--submission-proxy", "--state-dir", "-V", "--version", "--help")
 PLAY_ACTIONS = (
-    "play", "pull", "start", "stop", "restart", "recreate",
-    "delete-container", "delete-image", "delete-workspace", "logs", "status", "ps", "cancel", "open", "manager",
+    "play", "up", "pull", "start", "stop", "restart", "recreate", "down",
+    "delete-container", "delete-image", "delete-workspace", "logs", "status",
+    "ps", "cancel", "open", "manager", "ls", "operations", "operation",
 )
 MANAGER_ACTIONS = (
     "install", "update", "status", "open", "start", "stop", "restart",
     "uninstall", "purge", "sync-credentials",
 )
 OPTION_GROUPS = {
-    "login": (("--username",), ("--password-stdin",), ("--help",)),
+    "login": (("--username",), ("--password-stdin",), ("--jupyter-url",), ("--help",)),
     "tui": (("--help",),),
     "contests": (
         ("--page",), ("--page-size",), ("--all-pages",), ("--all",),
@@ -49,8 +52,8 @@ OPTION_GROUPS = {
         ("-m", "--mode"), ("--help",),
     ),
     "submission": (
-        ("--org",), ("--comp",), ("--task-id",), ("-w", "--wait"),
-        ("--wait-timeout",), ("--help",),
+        ("--org",), ("--comp",), ("--task-id",), ("-m", "--mode"),
+        ("-w", "--wait"), ("--wait-timeout",), ("--help",),
     ),
     "set-final": (("--help",),),
     "unset-final": (("--help",),),
@@ -60,27 +63,36 @@ OPTION_GROUPS = {
     "cache": (("--help",),),
     "completion": (("--help",),),
 }
+_PLAY_SCOPED_OPTIONS = (("--yes",), ("--help",))
+_PLAY_DETACH_OPTIONS = (("--detach",), *_PLAY_SCOPED_OPTIONS)
+_PLAY_RUNTIME_OPTIONS = (
+    ("--gpu", "--no-gpu"), ("--pull",), ("--wait-timeout",),
+    ("--open", "--detach"), *_PLAY_SCOPED_OPTIONS,
+)
 PLAY_OPTION_GROUPS = {
-    "play": (
-        ("--gpu", "--no-gpu"), ("--pull",), ("--wait-timeout",),
-        ("--open",), ("--yes",), ("--help",),
+    "play": _PLAY_RUNTIME_OPTIONS,
+    "up": _PLAY_RUNTIME_OPTIONS,
+    "recreate": _PLAY_RUNTIME_OPTIONS,
+    "pull": (("--pull",), *_PLAY_DETACH_OPTIONS),
+    "down": (("--volumes",), ("--force",), *_PLAY_DETACH_OPTIONS),
+    "delete-workspace": (("--force",), *_PLAY_DETACH_OPTIONS),
+    "logs": (("-f", "--follow"), ("--tail",), *_PLAY_SCOPED_OPTIONS),
+    "start": _PLAY_DETACH_OPTIONS,
+    "stop": _PLAY_DETACH_OPTIONS,
+    "restart": _PLAY_DETACH_OPTIONS,
+    "delete-container": _PLAY_DETACH_OPTIONS,
+    "delete-image": _PLAY_DETACH_OPTIONS,
+    "status": (("--json",), *_PLAY_SCOPED_OPTIONS),
+    "ps": (("--json",), *_PLAY_SCOPED_OPTIONS),
+    "cancel": _PLAY_SCOPED_OPTIONS,
+    "open": _PLAY_SCOPED_OPTIONS,
+    "ls": (("--json",), ("--help",)),
+    "operations": (
+        ("--limit",), ("--offset",), ("--competition",), ("--status",),
+        ("--action",), ("--json",), ("--help",),
     ),
-    "recreate": (
-        ("--gpu", "--no-gpu"), ("--pull",), ("--wait-timeout",),
-        ("--open",), ("--yes",), ("--help",),
-    ),
-    "pull": (("--pull",), ("--yes",), ("--help",)),
-    "delete-workspace": (("--force",), ("--yes",), ("--help",)),
-    "logs": (("-f", "--follow"), ("--tail",), ("--yes",), ("--help",)),
-    "start": (("--yes",), ("--help",)),
-    "stop": (("--yes",), ("--help",)),
-    "restart": (("--yes",), ("--help",)),
-    "delete-container": (("--yes",), ("--help",)),
-    "delete-image": (("--yes",), ("--help",)),
-    "status": (("--yes",), ("--help",)),
-    "ps": (("--yes",), ("--help",)),
-    "cancel": (("--yes",), ("--help",)),
-    "open": (("--yes",), ("--help",)),
+    "operation": (("--wait", "--cancel"), ("--help",)),
+    "manager-status": (("--json",), ("--help",)),
     "manager-install": (
         ("--bind",), ("--port",), ("--image",), ("--tls-cert",),
         ("--tls-key",), ("--public-url",), ("--yes",), ("--help",),
@@ -92,12 +104,13 @@ PLAY_OPTION_GROUPS = {
     "manager-purge": (("--force",), ("--help",)),
 }
 VALUE_OPTIONS = {
-    "login": {"--username"},
+    "login": {"--username", "--jupyter-url"},
     "contests": {"--page", "--page-size"},
     "download-data": {"-c", "--category", "-d", "--out-dir", "-o", "--output"},
     "play": {
         "--port", "--bind", "--pull", "--wait-timeout", "--tail", "--image",
         "--tls-cert", "--tls-key", "--public-url",
+        "--limit", "--offset", "--competition", "--status", "--action",
     },
     "submit": {
         "-o", "--output", "-s", "--source", "-n", "--note",
@@ -106,9 +119,13 @@ VALUE_OPTIONS = {
     "submissions": {
         "-a", "--author", "-p", "--page", "-n", "--page-size", "-m", "--mode",
     },
-    "submission": {"--org", "--comp", "--task-id", "--wait-timeout"},
+    "submission": {"--org", "--comp", "--task-id", "-m", "--mode", "--wait-timeout"},
 }
 REPEATABLE_OPTION_GROUPS = {"download-data": {"-c"}}
+
+for _command in ("contests", "tasks", "task", "submissions", "submission", "use", "ls", "show"):
+    OPTION_GROUPS[_command] = (*OPTION_GROUPS[_command], ("--json",))
+OPTION_GROUPS["doctor"] = (("--json",), ("--help",))
 
 
 def _matches(candidates: Iterable[str], prefix: str) -> list[str]:
@@ -120,25 +137,48 @@ def _matches(candidates: Iterable[str], prefix: str) -> list[str]:
     return sorted(matches.values(), key=str.lower)
 
 
-def _filesystem(prefix: str) -> list[str]:
-    expanded = os.path.expanduser(prefix or ".")
-    directory, base = os.path.split(expanded)
-    directory = directory or "."
+def iter_path_matches(
+    value: str,
+    *,
+    directories_only: bool = False,
+    cancelled: Callable[[], bool] | None = None,
+) -> Iterator[str]:
+    """Yield matching names without changing the user-typed parent path."""
+    if "\x00" in value or (cancelled is not None and cancelled()):
+        return
+    if value == "~":
+        yield "~/"
+        return
+
+    directory, base = os.path.split(value)
+    typed_parent = value[: len(value) - len(base)]
+    prefix = base.casefold()
+    separator = (
+        "\\"
+        if os.path.sep == "\\" and typed_parent.rfind("\\") > typed_parent.rfind("/")
+        else "/"
+    )
     try:
-        names = os.listdir(directory)
-    except OSError:
-        return []
-    original_directory = os.path.dirname(prefix)
-    candidates = []
-    for name in names:
-        if not name.lower().startswith(base.lower()):
-            continue
-        path = os.path.join(directory, name)
-        rendered = os.path.join(original_directory, name) if original_directory else name
-        if os.path.isdir(path):
-            rendered += "/"
-        candidates.append(rendered)
-    return sorted(candidates, key=str.lower)
+        with os.scandir(os.path.expanduser(directory) or ".") as entries:
+            for entry in entries:
+                if cancelled is not None and cancelled():
+                    return
+                if not entry.name.casefold().startswith(prefix):
+                    continue
+                try:
+                    is_directory = entry.is_dir()
+                except OSError:
+                    continue
+                if directories_only and not is_directory:
+                    continue
+                rendered = os.path.join(typed_parent, entry.name) if typed_parent else entry.name
+                yield rendered + separator if is_directory else rendered
+    except (OSError, ValueError):
+        return
+
+
+def _filesystem(prefix: str) -> list[str]:
+    return sorted(iter_path_matches(prefix or "."), key=str.lower)
 
 
 def _cached_contests(context: dict[str, Any]) -> list[str]:
@@ -181,12 +221,12 @@ def _cached_submissions_for(
 ) -> list[str]:
     if not target:
         return []
-    cache = context.get("cache", {})
-    bucket = cache.get("submissions", {}) if isinstance(cache, dict) else {}
-    items = bucket.get("/".join(target), []) if isinstance(bucket, dict) else []
+    from .submissions import cached_owned_submissions, cached_username
+
+    items = cached_owned_submissions("/".join(target), cached_username(), context=context)
     result = []
-    for item in items if isinstance(items, list) else []:
-        if isinstance(item, dict) and item.get("id"):
+    for item in items:
+        if item.get("id") is not None:
             submission_id = str(item["id"])
             result.append(submission_id)
             short_id = submission_id.split("-")[-1]
@@ -271,14 +311,15 @@ def _selected_option_values(words: list[str], aliases: set[str]) -> set[str]:
     selected: set[str] = set()
     for index, word in enumerate(words):
         if word in aliases and index + 1 < len(words):
-            selected.add(words[index + 1].casefold())
+            selected.add(words[index + 1])
         elif "=" in word and word.split("=", 1)[0] in aliases:
-            selected.add(word.split("=", 1)[1].casefold())
+            selected.add(word.split("=", 1)[1])
     return selected
 
 
 def _value_candidates(
-    command: str, words: list[str], prefix: str, action: str | None = None
+    command: str, words: list[str], prefix: str, action: str | None,
+    category_values: Iterable[str], context: dict[str, Any],
 ) -> list[str] | None:
     if not words:
         return None
@@ -290,15 +331,29 @@ def _value_candidates(
     ):
         return None
     if previous in {"--category", "-c"}:
-        selected = _selected_option_values(words[:-1], {"--category", "-c"})
-        return _matches(
-            (item for item in TASK_FILE_CATEGORIES if item.casefold() not in selected),
-            prefix,
+        from .contests import normalize_task_file_category
+        selected = set()
+        for value in _selected_option_values(words[:-1], {"--category", "-c"}):
+            try:
+                selected.add(normalize_task_file_category(value))
+            except ValueError:
+                continue
+        lowered = prefix.casefold()
+        return sorted(
+            (item for item in category_values if item not in selected and item.casefold().startswith(lowered)),
+            key=lambda item: (item.casefold(), item),
         )
     if previous in {"--mode", "-m"}:
-        return _matches(("partial", "complete", "both"), prefix)
+        modes = ("partial", "complete") if command == "submission" else ("partial", "complete", "both")
+        return _matches(modes, prefix)
     if previous == "--pull":
         return _matches(("always", "missing", "never"), prefix)
+    if previous == "--action":
+        return _matches(ACTION_NAMES, prefix)
+    if previous == "--status":
+        return _matches(OPERATION_STATUSES, prefix)
+    if previous == "--competition":
+        return _matches(_cached_contests(context), prefix)
     if previous in {"--output", "-o", "--source", "-s", "--out-dir", "-d"}:
         return _filesystem(prefix)
     if previous in VALUE_OPTIONS.get(command, set()):
@@ -411,16 +466,18 @@ def _fill_cache(
     if scope is None:
         return context
     kind, key, target = scope
-    if _cache_contains(context, kind, key):
+    if kind not in {"submissions", "task_files"} and _cache_contains(context, kind, key):
         return context
     try:
         from .api import ensure_fresh_state, get_auth
-        from .contests import load_competitions, load_tasks
+        from .contests import load_competitions, load_tasks, load_task_file_categories
         from .state import load_state, update_cache
-        from .submissions import get_username, load_submissions
+        from .submissions import cache_submission_query, cached_submission_snapshot, get_username, iter_submission_modes
 
         auth_state = load_state()
         if not auth_state:
+            return context
+        if kind == "submissions" and cached_submission_snapshot(key, get_username(auth_state), context=context) is not None:
             return context
         auth_state = ensure_fresh_state(auth_state)
         auth = get_auth(auth_state) if auth_state else None
@@ -439,21 +496,26 @@ def _fill_cache(
             )
         elif kind == "tasks":
             items = load_tasks(cookies, bearer, target[0], target[1])
+        elif kind == "task_files":
+            load_task_file_categories(cookies, bearer, *target)
+            return load_context()
         else:
+            username = get_username(auth_state)
+            if not username:
+                return context
             items = []
-            for mode in ("partial", "complete"):
-                mode_items, _ = load_submissions(
-                    cookies,
-                    bearer,
-                    target[0],
-                    target[1],
-                    target[2],
-                    author=get_username(auth_state),
-                    page=None,
-                    page_size=DEFAULT_SUBMISSION_PAGE_SIZE,
-                    mode=mode,
-                )
+            complete = True
+            for _, mode_items, last_page in iter_submission_modes(
+                cookies, bearer, target[0], target[1], target[2],
+                author=username, page=None, page_size=DEFAULT_SUBMISSION_PAGE_SIZE, mode="both",
+            ):
                 items.extend(mode_items)
+                complete &= last_page < MAX_PAGINATION_PAGES
+            cache_submission_query(
+                key, items, username=username, author=username, page=None,
+                page_size=DEFAULT_SUBMISSION_PAGE_SIZE, mode="both", complete=complete,
+            )
+            return load_context()
         update_cache(kind, key, items)
         return load_context()
     except Exception:
@@ -474,31 +536,12 @@ def _complete_entities(
 
 
 def _play_action(words: list[str]) -> tuple[str, list[str]]:
-    positionals = _positionals("play", words)
-    if positionals:
-        action = next(
-            (item for item in PLAY_ACTIONS if item.casefold() == positionals[0].casefold()),
-            None,
-        )
-        if action:
-            return action, positionals[1:]
-    return "play", positionals
-
-
-def _play_completion_action(words: list[str]) -> str:
-    action, remaining = _play_action(words)
-    if action == "manager" and remaining:
-        manager_action = next(
-            (
-                item
-                for item in MANAGER_ACTIONS
-                if item.casefold() == remaining[0].casefold()
-            ),
-            None,
-        )
-        if manager_action:
-            return f"manager-{manager_action}"
-    return action
+    action = "play"
+    if words and words[0] in PLAY_ACTIONS:
+        action, words = words[0], words[1:]
+    if action == "manager" and words and words[0] in MANAGER_ACTIONS:
+        action, words = f"manager-{words[0]}", words[1:]
+    return action, _positionals("play", words)
 
 
 def candidates(
@@ -555,10 +598,38 @@ def candidates(
     ):
         return []
 
-    action = _play_completion_action(arguments) if command == "play" else None
-    value_candidates = _value_candidates(command, arguments, prefix, action)
+    action, contest_words = _play_action(arguments) if command == "play" else (None, [])
+    category_values = list(TASK_FILE_CATEGORIES)
+    if command == "download-data" and arguments and arguments[-1] in {"--category", "-c"}:
+        try:
+            from .cli import _resolve_task_target
+            from .contests import cached_task_file_categories, find_task
+            org, comp, task_id, inherited = _resolve_task_target(_positionals(command, arguments[:-1]), context)
+            if not inherited:
+                if not supplied_context:
+                    context = _fill_cache(context, ("tasks", f"{org}/{comp}", (org, comp)))
+                task = find_task(context.get("cache", {}).get("tasks", {}).get(f"{org}/{comp}", []), task_id)
+                if not task:
+                    raise ValueError("No task")
+                task_id = str(task["id"])
+            cached = cached_task_file_categories(org, comp, task_id, context=context)
+            if cached is None and not supplied_context:
+                key = f"{org}/{comp}/{task_id}"
+                context = _fill_cache(context, ("task_files", key, (org, comp, task_id)))
+                cached = cached_task_file_categories(org, comp, task_id, context=context)
+            if cached is not None:
+                category_values = cached
+        except (ValueError, KeyError, TypeError):
+            pass
+    value_words, value_prefix, assignment = arguments, prefix, ""
+    if command == "play" and prefix.startswith("--") and "=" in prefix:
+        option, sep, value_prefix = prefix.partition("=")
+        value_words, assignment = [option], option + sep
+    value_candidates = _value_candidates(
+        command, value_words, value_prefix, action, category_values, context
+    )
     if value_candidates is not None:
-        return value_candidates
+        return [assignment + value for value in value_candidates] if assignment else value_candidates
     if prefix.startswith("-"):
         return _remaining_options(command, arguments, prefix, action)
 
@@ -576,8 +647,7 @@ def candidates(
         return _remaining_options(command, arguments, prefix)
 
     if command == "play":
-        positionals = _positionals(command, arguments)
-        if not positionals:
+        if not arguments:
             if not prefix:
                 return list(PLAY_ACTIONS)
             contests = _complete_entities(
@@ -585,27 +655,16 @@ def candidates(
                 supplied_context=supplied_context,
             )
             return _matches((*PLAY_ACTIONS, *contests), prefix)
-        base_action, contest_words = _play_action(arguments)
-        if base_action == "manager":
-            if not contest_words:
-                return _matches(MANAGER_ACTIONS, prefix)
-            manager_action = next(
-                (
-                    item
-                    for item in MANAGER_ACTIONS
-                    if item.casefold() == contest_words[0].casefold()
-                ),
-                None,
-            )
-            if manager_action:
-                return _remaining_options(
-                    command,
-                    arguments,
-                    prefix,
-                    f"manager-{manager_action}",
-                )
+        if action == "manager":
             return _matches(MANAGER_ACTIONS, prefix)
-        action = base_action
+        if action.startswith("manager-") or action in {"ls", "operations", "operation"}:
+            return _remaining_options(command, arguments, prefix, action)
+        if len(contest_words) == 1 and "/" not in contest_words[0]:
+            contests = _complete_entities(
+                context, [("contests", None)], f"{contest_words[0]}/{prefix}",
+                supplied_context=supplied_context,
+            )
+            return [ref.split("/", 1)[1] for ref in contests]
         if contest_words:
             return _remaining_options(command, arguments, prefix, action)
         if prefix:

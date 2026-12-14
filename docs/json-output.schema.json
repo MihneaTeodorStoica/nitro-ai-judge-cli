@@ -1,0 +1,235 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/MihneaTeodorStoica/nitro-ai-judge-cli/blob/main/docs/json-output.schema.json",
+  "title": "NAIJ CLI JSON output, schema version 1",
+  "type": "object",
+  "required": ["schema_version", "kind", "cached", "data"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "kind": {"enum": ["contests", "contest", "tasks", "task", "submissions", "submission", "use", "doctor", "play.status", "play.ps", "play.ls", "play.operations", "play.manager.status"]},
+    "cached": {"type": "boolean"},
+    "data": {"type": ["object", "array"]}
+  },
+  "$defs": {
+    "nonempty": {"type": "string", "pattern": "\\S"},
+    "id": {"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/nonempty"}]},
+    "number": {"type": "number", "minimum": 0},
+    "contest": {
+      "type": "object",
+      "required": ["organizationSlug", "competitionSlug"],
+      "properties": {
+        "organizationSlug": {"$ref": "#/$defs/nonempty"},
+        "competitionSlug": {"$ref": "#/$defs/nonempty"}
+      }
+    },
+    "task": {
+      "type": "object",
+      "required": ["id", "number"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "number": {"type": "integer", "minimum": 1}
+      }
+    },
+    "mode": {"enum": ["partial", "complete"]},
+    "submission": {
+      "type": "object",
+      "required": ["id", "mode"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "mode": {"$ref": "#/$defs/mode"},
+        "_mode": {"$ref": "#/$defs/mode"}
+      }
+    },
+    "use": {
+      "type": "object",
+      "required": ["contest", "task", "submission"],
+      "additionalProperties": false,
+      "properties": {
+        "contest": {"anyOf": [{"$ref": "#/$defs/contest"}, {"type": "null"}]},
+        "task": {"anyOf": [{"$ref": "#/$defs/task"}, {"type": "null"}]},
+        "submission": {"anyOf": [{"$ref": "#/$defs/submission"}, {"type": "null"}]}
+      }
+    },
+    "permissions": {"type": ["string", "null"], "pattern": "^0o[0-7]{1,4}$"},
+    "fileStatus": {"enum": ["present", "missing", "invalid"]},
+    "freshness": {"enum": ["missing", "unknown", "expired", "unexpired"]},
+    "compose": {"enum": ["missing", "compose available", "compose unavailable", "unavailable"]},
+    "doctor": {
+      "type": "object",
+      "required": ["exit_status", "platform", "version", "api_url", "api_source", "submission_proxy", "proxy_source", "state_dir", "state_source", "state_permissions", "file_permissions", "credentials_file", "credential_freshness", "freshness_note", "api_reachability", "docker_context", "container_tools", "manager_config", "manager_live", "guidance"],
+      "properties": {
+        "exit_status": {"enum": [0, 1]},
+        "platform": {"$ref": "#/$defs/nonempty"},
+        "version": {"$ref": "#/$defs/nonempty"},
+        "api_url": {"type": "string"},
+        "api_source": {"type": "string"},
+        "submission_proxy": {"type": "boolean"},
+        "proxy_source": {"type": "string"},
+        "state_dir": {"type": "string"},
+        "state_source": {"type": "string"},
+        "state_permissions": {"$ref": "#/$defs/permissions"},
+        "file_permissions": {"type": "object", "additionalProperties": {"$ref": "#/$defs/permissions"}},
+        "credentials_file": {"$ref": "#/$defs/fileStatus"},
+        "credential_freshness": {
+          "type": "object",
+          "required": ["access", "refresh"],
+          "properties": {
+            "access": {"$ref": "#/$defs/freshness"},
+            "refresh": {"$ref": "#/$defs/freshness"}
+          }
+        },
+        "freshness_note": {"type": "string"},
+        "api_reachability": {
+          "type": "object",
+          "required": ["reachable", "authenticated"],
+          "properties": {
+            "reachable": {"type": "boolean"},
+            "http_status": {"type": "integer", "minimum": 100, "maximum": 599},
+            "authenticated": {"enum": ["not tested", "accepted", "rejected", "inconclusive"]}
+          }
+        },
+        "docker_context": {"type": "string"},
+        "container_tools": {
+          "type": "object",
+          "required": ["docker", "podman"],
+          "properties": {
+            "docker": {"$ref": "#/$defs/compose"},
+            "podman": {"$ref": "#/$defs/compose"}
+          }
+        },
+        "manager_config": {"$ref": "#/$defs/fileStatus"},
+        "manager_live": {
+          "type": "object",
+          "required": ["status"],
+          "properties": {
+            "status": {"type": "string"},
+            "url": {"type": "string"},
+            "identity": {"const": "naij-play-manager"},
+            "version": {"type": ["string", "null"]},
+            "api_version": {"type": "integer"}
+          }
+        },
+        "guidance": {"type": "string"}
+      }
+    },
+    "reference": {
+      "type": "string",
+      "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
+    },
+    "imageState": {"enum": ["missing", "pulling", "ready", "error"]},
+    "playImage": {
+      "type": "object",
+      "required": ["name", "state"],
+      "properties": {
+        "name": {"$ref": "#/$defs/nonempty"},
+        "state": {"$ref": "#/$defs/imageState"}
+      }
+    },
+    "playCompetition": {
+      "type": "object",
+      "required": ["reference", "image_state", "workspace_state", "service_health", "containers"],
+      "properties": {
+        "reference": {"$ref": "#/$defs/reference"},
+        "organization": {"$ref": "#/$defs/nonempty"},
+        "competition": {"$ref": "#/$defs/nonempty"},
+        "image_state": {"$ref": "#/$defs/imageState"},
+        "workspace_state": {"enum": ["missing", "ready", "running", "stopped", "error"]},
+        "service_health": {"enum": ["unknown", "starting", "healthy", "unhealthy", "stopped"]},
+        "containers": {"type": "integer", "minimum": 0},
+        "workspace": {"anyOf": [{"$ref": "#/$defs/nonempty"}, {"type": "null"}]},
+        "images": {
+          "type": "object",
+          "required": ["notebook", "proxy"],
+          "properties": {
+            "notebook": {"$ref": "#/$defs/playImage"},
+            "proxy": {"$ref": "#/$defs/playImage"}
+          }
+        },
+        "image_fallback": {"type": "boolean"},
+        "jupyter_url": {"type": "string", "pattern": "^/nitro/competitions/[^/?#]+/[^/?#]+/jupyter/$"},
+        "proxy_url": {"type": "string", "pattern": "^/nitro/competitions/[^/?#]+/[^/?#]+/proxy/$"},
+        "updated_at": {"$ref": "#/$defs/number"},
+        "operation": {"$ref": "#/$defs/playOperation"}
+      }
+    },
+    "playOperation": {
+      "type": "object",
+      "required": ["id", "competition", "action", "status", "stage", "created_at", "updated_at"],
+      "properties": {
+        "id": {"$ref": "#/$defs/nonempty"},
+        "competition": {"$ref": "#/$defs/reference"},
+        "action": {"enum": ["pull", "play", "start", "stop", "restart", "recreate", "delete-image", "delete-container", "delete-workspace"]},
+        "status": {"enum": ["queued", "running", "complete", "failed", "cancelled", "interrupted"]},
+        "stage": {"$ref": "#/$defs/nonempty"},
+        "created_at": {"$ref": "#/$defs/number"},
+        "updated_at": {"$ref": "#/$defs/number"}
+      }
+    },
+    "playOperationSummary": {
+      "$ref": "#/$defs/playOperation",
+      "required": ["message", "started_at", "finished_at", "duration"],
+      "properties": {
+        "message": {"type": "string"},
+        "started_at": {"type": ["number", "null"], "minimum": 0},
+        "finished_at": {"type": ["number", "null"], "minimum": 0},
+        "duration": {"$ref": "#/$defs/number"},
+        "failure": {
+          "type": "object",
+          "required": ["type", "message"],
+          "properties": {"type": {"$ref": "#/$defs/nonempty"}, "message": {"type": "string"}},
+          "additionalProperties": false
+        }
+      },
+      "unevaluatedProperties": false
+    },
+    "playHistory": {
+      "type": "object",
+      "required": ["operations", "next_offset"],
+      "additionalProperties": false,
+      "properties": {
+        "operations": {"type": "array", "items": {"$ref": "#/$defs/playOperationSummary"}, "maxItems": 200},
+        "next_offset": {"type": ["integer", "null"], "minimum": 1, "maximum": 100000}
+      }
+    },
+    "playManagerStatus": {
+      "type": "object",
+      "required": ["info", "health"],
+      "additionalProperties": false,
+      "properties": {
+        "info": {
+          "type": "object",
+          "required": ["identity", "api_version", "manager_version", "minimum_cli_version", "base_path"],
+          "additionalProperties": false,
+          "properties": {
+            "identity": {"const": "naij-play-manager"},
+            "api_version": {"const": 1},
+            "manager_version": {"$ref": "#/$defs/nonempty"},
+            "minimum_cli_version": {"$ref": "#/$defs/nonempty"},
+            "base_path": {"const": "/nitro"}
+          }
+        },
+        "health": {
+          "type": "object",
+          "required": ["status"],
+          "additionalProperties": false,
+          "properties": {"status": {"enum": ["healthy", "unhealthy"]}}
+        }
+      }
+    }
+  },
+  "allOf": [
+    {"if": {"properties": {"kind": {"const": "contests"}}}, "then": {"properties": {"data": {"type": "array", "items": {"$ref": "#/$defs/contest"}}}}},
+    {"if": {"properties": {"kind": {"const": "contest"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/contest"}}}},
+    {"if": {"properties": {"kind": {"const": "tasks"}}}, "then": {"properties": {"data": {"type": "array", "items": {"$ref": "#/$defs/task"}}}}},
+    {"if": {"properties": {"kind": {"const": "task"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/task"}}}},
+    {"if": {"properties": {"kind": {"const": "submissions"}}}, "then": {"properties": {"data": {"type": "array", "items": {"$ref": "#/$defs/submission"}}}}},
+    {"if": {"properties": {"kind": {"const": "submission"}}}, "then": {"properties": {"data": {"$ref": "#/$defs/submission"}}}},
+    {"if": {"properties": {"kind": {"const": "use"}}}, "then": {"properties": {"cached": {"const": false}, "data": {"$ref": "#/$defs/use"}}}},
+    {"if": {"properties": {"kind": {"const": "doctor"}}}, "then": {"properties": {"cached": {"const": false}, "data": {"$ref": "#/$defs/doctor"}}}},
+    {"if": {"properties": {"kind": {"enum": ["play.status", "play.ps"]}}}, "then": {"properties": {"cached": {"const": false}, "data": {"$ref": "#/$defs/playCompetition"}}}},
+    {"if": {"properties": {"kind": {"const": "play.ls"}}}, "then": {"properties": {"cached": {"const": false}, "data": {"type": "array", "items": {"$ref": "#/$defs/playCompetition"}}}}},
+    {"if": {"properties": {"kind": {"const": "play.operations"}}}, "then": {"properties": {"cached": {"const": false}, "data": {"$ref": "#/$defs/playHistory"}}}},
+    {"if": {"properties": {"kind": {"const": "play.manager.status"}}}, "then": {"properties": {"cached": {"const": false}, "data": {"$ref": "#/$defs/playManagerStatus"}}}}
+  ]
+}
