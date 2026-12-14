@@ -40,8 +40,8 @@ class TUIRequirements(unittest.IsolatedAsyncioTestCase):
                         break
                     await pilot.pause(.05)
                 original_focus = app.query_one("#view-nav", tui.Tabs)
-                original_focus.focus(scroll_visible=False)
-                await pilot.pause()
+                app.set_focus(original_focus, scroll_visible=False)
+                await fixtures.wait_for_ui(lambda: app.focused is original_focus and app.active_pane == "right")
                 overview.scroll_to(y=7, animate=False, immediate=True)
                 await pilot.pause()
                 original_scroll = overview.scroll_y
@@ -49,19 +49,17 @@ class TUIRequirements(unittest.IsolatedAsyncioTestCase):
                 with patch.object(tui, "load_task_view", side_effect=AssertionError("search must be local")) as load:
                     await pilot.press("/")
                     field = app.query_one("#overview-filter", Input)
+                    await fixtures.wait_for_ui(lambda: search.display and app.focused is field)
                     field.value = "hidden-marker"
-                    await pilot.pause()
-                    self.assertEqual(str(count.content), "Match 0/0")
+                    await fixtures.wait_for_ui(lambda: str(count.content) == "Match 0/0")
                     self.assertNotIn("example.test", str(result.content))
 
                     field.value = ".+"
-                    await pilot.pause()
-                    self.assertEqual(str(count.content), "Match 1/1")
+                    await fixtures.wait_for_ui(lambda: str(count.content) == "Match 1/1")
                     self.assertIn(">.+", result.content.plain)
 
                     field.value = "needle"
-                    await pilot.pause()
-                    self.assertEqual(str(count.content), "Match 1/2")
+                    await fixtures.wait_for_ui(lambda: str(count.content) == "Match 1/2")
                     self.assertIn(">Needle", result.content.plain)
                     await pilot.press("enter", "shift+f3")
                     await pilot.pause()

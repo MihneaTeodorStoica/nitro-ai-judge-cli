@@ -27,6 +27,14 @@ from textual.widgets import (  # noqa: E402
 from nitro_ai_judge_cli import cli, state, tui  # noqa: E402
 
 
+async def wait_for_ui(condition) -> None:
+    async def ready() -> None:
+        while not condition():
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(ready(), timeout=5)
+
+
 AUTH_STATE = {
     "access_token": "token",
     "refresh_token": "refresh",
@@ -928,9 +936,8 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 rows = app.query_one("#submission-list", ListView)
                 self.assertEqual(len(rows.children), 1)
                 self.assertEqual(app.visible_submissions[0]["id"], "mine")
-                app.query_one("#task-list", ListView).focus()
-                await pilot.pause()
-                self.assertEqual(app.active_pane, "tasks")
+                app.set_focus(app.query_one("#task-list", ListView), scroll_visible=False)
+                await wait_for_ui(lambda: app.active_pane == "tasks")
                 self.assertTrue(await pilot.click(rows.children[0]))
                 await pilot.pause()
                 self.assertEqual(state.selected_submission(), "mine")

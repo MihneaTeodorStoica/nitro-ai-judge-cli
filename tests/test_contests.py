@@ -710,7 +710,10 @@ class TaskFileTests(unittest.TestCase):
         symlink = zipfile.ZipInfo("subdir/link")
         symlink.create_system = 3
         symlink.external_attr = (stat.S_IFLNK | 0o777) << 16
-        for member in ("../outside.txt", "subdir/CON.txt", "subdir\\outside.txt", "Safe.csv", "data.zip", symlink):
+        # ZipInfo's constructor normalizes the host separator on Windows.
+        backslash = zipfile.ZipInfo("subdir/outside.txt")
+        backslash.filename = "subdir\\outside.txt"
+        for member in ("../outside.txt", "subdir/CON.txt", backslash, "Safe.csv", "data.zip", symlink):
             with self.subTest(member=member), tempfile.TemporaryDirectory() as directory:
                 archive = io.BytesIO()
                 with zipfile.ZipFile(archive, "w") as zipped:

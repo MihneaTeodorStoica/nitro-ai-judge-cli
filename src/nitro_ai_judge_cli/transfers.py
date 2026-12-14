@@ -157,7 +157,10 @@ class Multipart:
         for name, (path, content_type) in files.items():
             filename = Path(path).name.replace('"', "_").replace("\r", "_").replace("\n", "_")
             self._literal(f'--{self.boundary}\r\nContent-Disposition: form-data; name="{name}"; filename="{filename}"\r\nContent-Type: {content_type}\r\n\r\n'.encode())
-            metadata = os.stat(path)
+            # Query an open handle both here and during replay. On Windows,
+            # path stat and descriptor stat can report different file IDs.
+            with open(path, "rb") as stream:
+                metadata = os.fstat(stream.fileno())
             self.parts.append((path, _upload_stat(metadata)))
             self.length += metadata.st_size
             self._literal(b"\r\n")

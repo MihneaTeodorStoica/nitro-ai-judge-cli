@@ -1897,7 +1897,12 @@ class NitroTUI(App[int]):
 
         async def replace_items() -> None:
             await view.clear()
+            # Shutdown can prune the view while the cleared children finish.
+            if not view.is_attached:
+                return
             await view.extend(items)
+            if not view.is_attached:
+                return
             edit = self._entity_filter
             if edit is not None and edit.view is view:
                 self._highlight_entity(view, edit.highlight)
@@ -1923,6 +1928,8 @@ class NitroTUI(App[int]):
 
     async def render_contests(self) -> None:
         async with self._entity_render_lock:
+            if not self.is_running:
+                return
             query = self.query_one("#contest-filter", Input).value
             self.visible_contests = [
                 item
@@ -1941,6 +1948,8 @@ class NitroTUI(App[int]):
 
     async def render_tasks(self) -> None:
         async with self._entity_render_lock:
+            if not self.is_running:
+                return
             query = self.query_one("#task-filter", Input).value
             visible_numbered = [
                 (number, item)
@@ -2633,6 +2642,8 @@ class NitroTUI(App[int]):
             await self._render_submissions()
 
     async def _render_submissions(self, *, received: bool = False) -> None:
+        if not self.is_running:
+            return
         query = self.query_one("#submission-filter", Input).value
         owned = self._owned_submissions()
         self.visible_submissions = [
@@ -2646,6 +2657,8 @@ class NitroTUI(App[int]):
         await self._render_entity_list(
             "submission", query, (self._submission_item(row) for row in self.visible_submissions), selected
         )
+        if not self.is_running:
+            return
         self._update_submission_title(owned)
         self._render_view_nav()
         self._resume_pending_submission_poll_current()
@@ -3129,7 +3142,7 @@ class NitroTUI(App[int]):
                 viewport = self.query_one("#view-overview", VerticalScroll)
                 self._overview_search = _OverviewSearch(self.focused, viewport.scroll_y)
                 self.query_one("#overview-search").display = True
-            field.focus(scroll_visible=False)
+            self.set_focus(field, scroll_visible=False)
             self._refresh_context_bindings()
             return
         name = self._entity_list_name()
@@ -3338,7 +3351,7 @@ class NitroTUI(App[int]):
         self._mark_focus()
 
     def _mark_focus(self) -> None:
-        if not self.is_mounted:
+        if not self.is_running:
             return
         if self._overview_search is not None and not self._can_search_overview():
             self._close_overview_search()
@@ -3353,7 +3366,7 @@ class NitroTUI(App[int]):
         )
 
     def on_descendant_focus(self, event: events.DescendantFocus) -> None:
-        if event.widget is not self.focused:
+        if not event.widget.is_attached or event.widget is not self.focused:
             return
         edit = self._entity_filter
         if edit is not None and event.widget is not edit.field:
