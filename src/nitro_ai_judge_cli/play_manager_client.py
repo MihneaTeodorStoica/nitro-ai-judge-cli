@@ -115,7 +115,10 @@ class ManagerClient:
 
     def competitions(self) -> list[dict[str, Any]]:
         value = self._request("GET", f"{BASE_PATH}/api/v1/competitions")
-        return [item for item in value.get("competitions", []) if isinstance(item, dict)]
+        items = value.get("competitions")
+        if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+            raise ManagerConnectionError("Unexpected competition inventory from Play manager")
+        return items
 
     def competition(self, org: str, competition: str) -> dict[str, Any]:
         return self._request(

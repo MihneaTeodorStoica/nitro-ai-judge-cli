@@ -286,9 +286,38 @@ def _cache_entry(
     if not isinstance(bucket, dict) or key not in bucket:
         return None
     items = bucket[key]
-    if not isinstance(items, list):
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
         return None
-    return [item for item in items if isinstance(item, dict)]
+    return items
+
+
+def _cached_task(
+    context: dict[str, Any], contest: tuple[str, str] | None, task_id: str | None,
+) -> tuple[dict[str, Any], int] | None:
+    if contest is None or task_id is None:
+        return None
+    for number, item in enumerate(_cache_entry(context, "tasks", "/".join(contest)) or (), 1):
+        if item.get("id") is None or str(item["id"]) != task_id:
+            continue
+        selected = context.get("task")
+        if isinstance(selected, dict) and str(selected.get("id")) == task_id:
+            item = {**item, **selected, "id": item["id"]}
+        return item, number
+    return None
+
+
+def _cached_contest(
+    context: dict[str, Any], contest: tuple[str, str] | None,
+) -> dict[str, Any] | None:
+    cache = context.get("cache")
+    bucket = cache.get("contests") if isinstance(cache, dict) else None
+    if isinstance(bucket, dict) and contest is not None:
+        for values in bucket.values():
+            if isinstance(values, list):
+                for item in values:
+                    if selected_contest({"contest": item}) == contest:
+                        return item
+    return None
 
 
 def _offline_error(message: str, command: str) -> int:
@@ -360,46 +389,23 @@ def _dispatch_offline(args: argparse.Namespace) -> int:
         return 0
 
     if task_id is not None:
-        items = _cache_entry(context, "tasks", f"{contest[0]}/{contest[1]}")
-        task = next(
-            (item for item in items or [] if str(item.get("id")) == task_id), None
-        )
-        if task is None:
+        match = _cached_task(context, contest, task_id)
+        if match is None:
             return _offline_error(
                 f"task {task_id} is missing from the cached task list", "naij show"
             )
-        selected = context.get("task")
-        if isinstance(selected, dict) and str(selected.get("id")) == task_id:
-            task = {**task, **selected}
+        task, number = match
         if "statement" not in task:
             return _offline_error(
                 f"cached details for task {task_id} are incomplete", "naij show"
             )
-        display_id = selected_task_number(context) or task_id
         print("[cached; freshness unavailable]")
-        if display_id != task_id:
-            print(f"Task number: {display_id}")
+        if str(number) != task_id:
+            print(f"Task number: {number}")
         print_task(task_id, task)
         return 0
 
-    cache = context.get("cache")
-    bucket = cache.get("contests") if isinstance(cache, dict) else None
-    cached_contest = None
-    if isinstance(bucket, dict):
-        for values in bucket.values():
-            if not isinstance(values, list):
-                continue
-            cached_contest = next(
-                (
-                    item
-                    for item in values
-                    if isinstance(item, dict)
-                    and selected_contest({"contest": item}) == contest
-                ),
-                None,
-            )
-            if cached_contest is not None:
-                break
+    cached_contest = _cached_contest(context, contest)
     if cached_contest is None:
         return _offline_error(
             f"{contest[0]}/{contest[1]} is missing from the competition cache",

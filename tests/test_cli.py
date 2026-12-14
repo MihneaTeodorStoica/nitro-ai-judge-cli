@@ -660,7 +660,7 @@ class ContextDispatchTests(unittest.TestCase):
         contest = {"organizationSlug": "org", "competitionSlug": "contest"}
         task_context = {
             "contest": contest,
-            "task": {"id": "backend-task", "title": "Detailed", "statement": "Cached statement"},
+            "task": {"id": "backend-task", "title": "Detailed", "statement": "Cached statement", "number": 99},
             "cache": {
                 "tasks": {
                     "org/contest": [
@@ -677,6 +677,17 @@ class ContextDispatchTests(unittest.TestCase):
             self.assertIn("Task number: 2", task[1])
             self.assertIn("ID: backend-task", task[1])
             self.assertIn("Cached statement", task[1])
+            code, output, error = invoke(cli.main, ["show", "--offline", "--json"])
+            self.assertEqual(code, 0, error)
+            detail = json.loads(output)["data"]
+            self.assertEqual((detail["id"], detail["number"], detail["statement"]),
+                             ("backend-task", 2, "Cached statement"))
+
+            incomplete = {**task_context, "task": {"id": "backend-task"}}
+            state.save_context(incomplete)
+            code, output, error = invoke(cli.main, ["show", "--offline", "--json"])
+            self.assertEqual((code, output), (1, ""))
+            self.assertIn("refresh without --offline", error)
 
             submission_context = {
                 **task_context,

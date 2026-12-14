@@ -830,6 +830,18 @@ class ManagerConfigurationTests(unittest.TestCase):
 
 
 class ManagerClientTests(unittest.TestCase):
+    def test_inventory_distinguishes_empty_from_malformed_payloads(self) -> None:
+        client = ManagerClient("http://localhost", "token")
+        for payload in ({}, {"competitions": {}}, {"competitions": [{"reference": "org/contest"}, None]}):
+            with (
+                self.subTest(payload=payload),
+                patch.object(client, "_request", return_value=payload),
+                self.assertRaisesRegex(play.ManagerConnectionError, "Unexpected competition inventory"),
+            ):
+                client.competitions()
+        with patch.object(client, "_request", return_value={"competitions": []}):
+            self.assertEqual(client.competitions(), [])
+
     def test_wait_operation_honors_local_stop_without_remote_cancel(self) -> None:
         client = ManagerClient("http://localhost", "token")
         stop_event = threading.Event()

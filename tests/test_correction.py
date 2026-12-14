@@ -15,13 +15,13 @@ from unittest.mock import patch, MagicMock
 from urllib.parse import parse_qs, urlsplit
 import zipfile
 
-from nitro_ai_judge_cli import api, cli, completion, contests, state, submissions
+from nitro_ai_judge_cli import api, cli, completion, contests, diagnostics, state, submissions
 from nitro_ai_judge_cli import json_output
 from nitro_ai_judge_cli.transfers import CHUNK, Multipart, receive, atomic_copy
 from nitro_ai_judge_cli.manager.openapi import contract
 from nitro_ai_judge_cli.manager.app import create_app, operations
 from nitro_ai_judge_cli.manager.store import ManagerStore
-from nitro_ai_judge_cli.play_protocol import BASE_PATH
+from nitro_ai_judge_cli.play_protocol import API_VERSION, BASE_PATH, MANAGER_IDENTITY, MANAGER_VERSION, MINIMUM_CLI_VERSION
 
 
 class StreamingTests(unittest.TestCase):
@@ -177,7 +177,7 @@ class JSONTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             result = cli.main(words)
-        if result == 0 and validate_json:
+        if validate_json and out.getvalue():
             try: import jsonschema
             except ImportError: pass
             else:
@@ -194,27 +194,102 @@ class JSONTests(unittest.TestCase):
             return code, binary_stdout.getvalue(), stderr.getvalue()
 
     def test_readonly_command_matrix(self):
-        state.set_contest({'organizationSlug':'org','competitionSlug':'contest'})
-        state.set_task({'id':'backend-task'})
-        manager=MagicMock()
-        manager.info.return_value={'api_version':1}
-        manager.health.return_value={'status':'healthy'}
-        manager.competitions.return_value=[]
-        manager.competition.return_value={'reference':'org/contest','workspace_state':'running'}
-        manager.operation_history.return_value={'operations':[], 'next_offset':None}
-        item = {"id": "canonical-id", "username": "fixture"}
+        contest = {"organizationSlug": "org", "competitionSlug": "contest", "title": "Fixture Contest"}
+        first = {"id": 73, "title": "First Task"}
+        task = {"id": 101, "title": "Second Task", "statement": "Fixture statement"}
+        item = {"id": "canonical-id", "username": "fixture", "state": "success"}
+        complete = {**item, "_mode": "complete", "partialTaskScore": 82, "completeTaskScore": 96}
+        state.save_state({"username": "fixture", "access_token": "fixture"})
+        state.set_contest(contest)
+        state.set_task(task)
+        state.set_submission(complete)
+        state.update_cache("contests", "all", [contest])
+        state.update_cache("tasks", "org/contest", [first, task])
+        state.update_cache("submissions", "org/contest/101", [{**item, "_mode": "partial"}, complete])
+
+        manager = MagicMock()
+        manager.info.return_value = {
+            "identity": MANAGER_IDENTITY, "api_version": API_VERSION, "manager_version": MANAGER_VERSION,
+            "minimum_cli_version": MINIMUM_CLI_VERSION, "base_path": BASE_PATH,
+        }
+        manager.health.return_value = {"status": "healthy"}
+        snapshot = {
+            "organization": "org", "competition": "contest", "reference": "org/contest",
+            "image_state": "ready", "workspace_state": "running", "service_health": "healthy", "containers": 2,
+            "workspace": "fixture-workspace", "image_fallback": False, "updated_at": 20,
+            "images": {"notebook": {"name": "local/notebook", "state": "ready"},
+                       "proxy": {"name": "local/judge-proxy", "state": "ready"}},
+            "jupyter_url": "/nitro/competitions/org/contest/jupyter/",
+            "proxy_url": "/nitro/competitions/org/contest/proxy/",
+        }
+        manager.competitions.return_value = [snapshot]
+        manager.competition.return_value = snapshot
+        operation = {"id": "fixture-op", "competition": "org/contest", "action": "play",
+                     "status": "complete", "stage": "complete", "message": "Ready",
+                     "created_at": 10, "updated_at": 20, "started_at": 12, "finished_at": 20, "duration": 8}
+        manager.operation_history.return_value = {"operations": [operation], "next_offset": None}
+
+        cases = [
+            (["contests"], "contests", False), (["tasks"], "tasks", False), (["task"], "task", False),
+            (["submissions"], "submissions", False), (["submission", "canonical-id"], "submission", False),
+            (["use"], "use", False), (["ls"], "submissions", False), (["show"], "submission", False),
+            (["ls", "--offline"], "submissions", True), (["show", "--offline"], "submission", True),
+            (["play", "ls"], "play.ls", False), (["play", "status"], "play.status", False),
+            (["play", "ps"], "play.ps", False), (["play", "operations"], "play.operations", False),
+            (["play", "manager", "status"], "play.manager.status", False),
+        ]
         with (
             patch.object(cli, "require_auth", return_value=({"username": "fixture"}, ("", ""), "fixture")),
-            patch.object(contests, "load_tasks", return_value=[{"id": "backend-task"}]),
+            patch.object(contests, "load_competitions", return_value=[contest]),
+            patch.object(contests, "load_tasks", return_value=[first, task]),
+            patch.object(contests, "load_task_view", return_value={"task": task}),
             patch.object(submissions, "load_submissions", return_value=([item], 1)),
-            patch.object(submissions, "load_submission", return_value={**item, "completeTaskScore": .8}),
+            patch.object(submissions, "load_submission", return_value=complete),
             patch.object(json_output.ManagerClient, "from_state", return_value=manager),
         ):
-            for words in [['tasks'], ['submissions'], ['submission','canonical-id'], ['use'], ['ls'], ['play','ls'], ['play','status'], ['play','ps'], ['play','operations'], ['play','manager','status']]:
+            for words, kind, cached in cases:
                 with self.subTest(words=words):
-                    code, output, error=self.invoke([*words,'--json'])
-                    self.assertEqual(code,0,error)
-                    self.assertEqual(json.loads(output)['schema_version'],1)
+                    code, output, error = self.invoke([*words, "--json"])
+                    self.assertEqual(code, 0, error)
+                    value = json.loads(output)
+                    self.assertEqual((value["schema_version"], value["kind"], value["cached"]), (1, kind, cached))
+                    if kind == "task":
+                        self.assertEqual((value["data"]["id"], value["data"]["number"]), (101, 2))
+                    elif kind == "tasks":
+                        self.assertEqual([(row["id"], row["number"]) for row in value["data"]], [(73, 1), (101, 2)])
+                    elif kind == "submission":
+                        self.assertEqual(value["data"]["mode"], "complete")
+                    elif kind in {"play.status", "play.ps"}:
+                        self.assertEqual(value["data"]["workspace_state"], "running")
+                        self.assertEqual(value["data"]["containers"], 2)
+                    elif kind == "play.ls":
+                        self.assertEqual(value["data"][0]["reference"], "org/contest")
+                    elif kind == "play.operations":
+                        self.assertEqual(value["data"]["operations"][0]["id"], "fixture-op")
+        manager.competitions.assert_called_once_with()
+
+    def test_json_play_refuses_other_service_before_sending_inventory_requests(self):
+        manager = MagicMock()
+        manager.info.return_value = {"identity": "unrelated-service", "api_version": API_VERSION}
+        with patch.object(json_output.ManagerClient, "from_state", return_value=manager):
+            code, output, error = self.invoke(["play", "ls", "--json"])
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("not a Nitro Play manager", error)
+        manager.competitions.assert_not_called()
+
+    def test_json_doctor_completes_unhealthy_report_with_no_state_writes(self):
+        with (
+            patch.object(diagnostics, "api_reachability", return_value={"reachable": True, "http_status": 200}),
+            patch.object(diagnostics.shutil, "which", return_value=None),
+        ):
+            code, output, error = self.invoke(["doctor", "--json"])
+        self.assertEqual(code, 1)
+        value = json.loads(output)
+        self.assertEqual((value["schema_version"], value["kind"], value["cached"]), (1, "doctor", False))
+        self.assertEqual(value["data"]["credentials_file"], "missing")
+        self.assertEqual(value["data"]["exit_status"], 1)
+        self.assertIn("naij login", error)
+        self.assertEqual(list(Path(self.root.name).iterdir()), [])
 
     def test_task_json_preserves_backend_id_and_number(self):
         auth = ({'username':'tester'}, ('cf','cookie'), 'bearer')
@@ -265,8 +340,12 @@ class JSONTests(unittest.TestCase):
                     headers["x-username"] = "tester"
                 elif path == "/api/auth/refreshToken":
                     response = {"access_token": "rotated-access", "refresh_token": "rotated-refresh"}
+                elif path == "/api" and self.command == "HEAD":
+                    response = {}
                 elif authorization != "Bearer rotated-access":
                     status, response = 401, {"message": "A rotated token is required"}
+                elif path == "/api/auth/antiCheat":
+                    response = {"detail": "body-not-for-diagnostics"}
                 elif path == f"{competition}/tasks":
                     response = task_list
                 elif path == task_route:
@@ -313,9 +392,10 @@ class JSONTests(unittest.TestCase):
                 for key, value in headers.items():
                     self.send_header(key, value)
                 self.end_headers()
-                self.wfile.write(payload)
+                if self.command != "HEAD":
+                    self.wfile.write(payload)
 
-            do_GET = do_POST = respond
+            do_HEAD = do_GET = do_POST = respond
 
         with ThreadingHTTPServer(("127.0.0.1", 0), JudgeFixture) as server:
             worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
@@ -383,12 +463,30 @@ class JSONTests(unittest.TestCase):
                     self.assertEqual(result["state"], "success")
                     run("set-final", sid)
                     run("unset-final", sid)
+
+                    def state_snapshot():
+                        return {
+                            path.name: (path.read_bytes(), path.stat().st_mode, path.stat().st_mtime_ns)
+                            for path in Path(self.root.name).iterdir() if path.is_file()
+                        }
+
+                    before = state_snapshot()
+                    with patch.object(diagnostics.shutil, "which", return_value=None):
+                        report = run("doctor", "--json", as_json=True)
+                    self.assertEqual(report["api_reachability"]["authenticated"], "accepted")
+                    self.assertNotIn("body-not-for-diagnostics", json.dumps(report))
+                    self.assertEqual(state_snapshot(), before)
             finally:
                 server.shutdown()
                 worker.join(timeout=3)
 
         auth = [entry for entry in requests if entry[1].startswith("/api/auth/")]
-        self.assertEqual([entry[1] for entry in auth], ["/api/auth/login", "/api/auth/refreshToken"])
+        self.assertEqual([(entry[0], entry[1]) for entry in auth], [
+            ("POST", "/api/auth/login"), ("POST", "/api/auth/refreshToken"), ("GET", "/api/auth/antiCheat"),
+        ])
+        self.assertEqual(auth[-1][3], "Bearer rotated-access")
+        reachability, = [entry for entry in requests if entry[0] == "HEAD"]
+        self.assertEqual((reachability[1], reachability[3]), ("/api", None))
         encoded = base64.b64encode(hashlib.sha256(b"fixture-password").digest()).decode()
         self.assertEqual(parse_qs(auth[0][-1].decode()), {"username": ["alias"], "password": [encoded]})
         self.assertEqual(parse_qs(auth[1][-1].decode()), {"refreshToken": ["first-refresh"]})
@@ -437,7 +535,9 @@ class JSONTests(unittest.TestCase):
         self.assertIn('progress', error)
 
     def test_offline_and_readonly_use(self):
-        state.update_cache('contests', 'all', [{'title':'cached'}])
+        state.update_cache("contests", "all", [
+            {"organizationSlug": "org", "competitionSlug": "contest", "title": "cached"}
+        ])
         with patch.object(cli, 'require_auth', side_effect=AssertionError('network/auth')):
             code, output, error = self.invoke(['ls','--offline','--json'])
         self.assertEqual(code, 0, error)
@@ -451,6 +551,7 @@ class JSONTests(unittest.TestCase):
         item = {"id": "owned-submission", "username": "tester", "_mode": "complete"}
         state.set_contest({"organizationSlug": "org", "competitionSlug": "contest"})
         state.set_task({"id": "73"})
+        state.update_cache("tasks", "org/contest", [{"id": 73}])
         state.update_cache("submissions", "org/contest/73", [item])
         state.set_submission(item)
         with patch.object(cli, "require_auth", side_effect=AssertionError("use must be local")):
@@ -465,6 +566,15 @@ class JSONTests(unittest.TestCase):
             code, output, error = self.invoke(["use"], validate_json=False)
             self.assertEqual(code, 0, error)
             self.assertIn("Submission: (none)", output)
+
+    def test_json_rejects_malformed_cached_competition_without_partial_output(self):
+        state.update_cache("contests", "all", [
+            {"organizationSlug": "org", "competitionSlug": "contest"},
+            {"title": "missing identity"},
+        ])
+        code, output, error = self.invoke(["ls", "--offline", "--json"])
+        self.assertEqual((code, output), (1, ""))
+        self.assertIn("Unexpected competition", error)
 
     def test_discovered_categories_complete_and_external_links_rejected(self):
         context = {'contest': {'organizationSlug':'org','competitionSlug':'contest'}, 'task':{'id':'id'},
