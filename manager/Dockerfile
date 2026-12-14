@@ -12,9 +12,10 @@ COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 
 WORKDIR /opt/naij
-COPY pyproject.toml README.md LICENSE ./
+COPY pyproject.toml setup.py README.md LICENSE NOTICE ./
+COPY LICENSES ./LICENSES
 COPY src ./src
-RUN python -m pip install ".[manager]" \
+RUN python -m pip install . \
     && docker compose version \
     && mkdir -p /var/lib/naij/projects \
     && chmod 0700 /var/lib/naij /var/lib/naij/projects

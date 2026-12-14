@@ -5,9 +5,9 @@ pkgrel=1
 pkgdesc='CLI client for judge.nitro-ai.org'
 arch=('any')
 url='https://github.com/MihneaTeodorStoica/nitro-ai-judge-cli'
-license=('MIT' 'OFL-1.1')
-depends=('python' 'python-textual>=8.2' 'python-textual<9' 'python-aiohttp>=3.10' 'python-aiohttp<4')
-makedepends=('git' 'python-build' 'python-installer' 'python-setuptools' 'python-wheel')
+license=('MIT AND OFL-1.1')
+depends=('python>=3.10' 'python-textual>=8.2' 'python-textual<9' 'python-aiohttp>=3.14.4' 'python-aiohttp<4')
+makedepends=('git' 'python-build' 'python-installer' 'python-setuptools>=77' 'python-wheel')
 optdepends=('podman: preferred Play runtime' 'podman-compose: Podman Compose provider' 'docker: alternative Play runtime' 'docker-compose: Docker Compose plugin')
 source=("$pkgname::git+$url.git#tag=v$pkgver")
 sha256sums=('SKIP')

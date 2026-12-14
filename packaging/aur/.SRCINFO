@@ -4,17 +4,16 @@ pkgbase = nitro-ai-judge-cli
 	pkgrel = 1
 	url = https://github.com/MihneaTeodorStoica/nitro-ai-judge-cli
 	arch = any
-	license = MIT
-	license = OFL-1.1
+	license = MIT AND OFL-1.1
 	makedepends = git
 	makedepends = python-build
 	makedepends = python-installer
-	makedepends = python-setuptools
+	makedepends = python-setuptools>=77
 	makedepends = python-wheel
-	depends = python
+	depends = python>=3.10
 	depends = python-textual>=8.2
 	depends = python-textual<9
-	depends = python-aiohttp>=3.10
+	depends = python-aiohttp>=3.14.4
 	depends = python-aiohttp<4
 	optdepends = podman: preferred Play runtime
 	optdepends = podman-compose: Podman Compose provider

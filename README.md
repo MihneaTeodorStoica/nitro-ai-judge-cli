@@ -41,11 +41,11 @@ From PyPI:
 pipx install nitro-ai-judge-cli
 ```
 
-On Arch Linux:
-available on AUR as `nitro-ai-judge-cli`
-```bash
-yay -S nitro-ai-judge-cli
-```
+On Arch Linux, the community-maintained
+[`nitro-ai-judge-cli` AUR package](https://aur.archlinux.org/packages/nitro-ai-judge-cli)
+is still at **2.2.1-2**. Use the PyPI installation above for the current CLI,
+including `naij tui`. The [AUR maintainer handoff](docs/aur-packaging.md) covers
+the proposed 3.2.0 update.
 
 From a checkout:
 
@@ -140,14 +140,13 @@ clearing cache never changes credentials or the current selection.
 ### Screenshots and keyboard walkthrough
 
 These are real UI captures using fictional offline fixtures, not live submissions.
-The release-pinned images below resolve after `v3.2.0` is published; branch previews
-and reproduction instructions are in [`docs/assets/README.md`](docs/assets/README.md).
+See [`docs/assets/README.md`](docs/assets/README.md) for reproduction instructions.
 
-![Three-pane NAIJ TUI overview](https://raw.githubusercontent.com/MihneaTeodorStoica/nitro-ai-judge-cli/v3.2.0/docs/assets/tui-overview.png)
+![Three-pane NAIJ TUI overview](docs/assets/tui-overview.png)
 
-![Ten-second keyboard navigation and contextual help](https://raw.githubusercontent.com/MihneaTeodorStoica/nitro-ai-judge-cli/v3.2.0/docs/assets/tui-keyboard.gif)
+![Ten-second keyboard navigation and contextual help](docs/assets/tui-keyboard.gif)
 
-![Play manager with running, stopped, and missing environments](https://raw.githubusercontent.com/MihneaTeodorStoica/nitro-ai-judge-cli/v3.2.0/docs/assets/play-manager.png)
+![Play manager with running, stopped, and missing environments](docs/assets/play-manager.png)
 
 The longer notebook/runtime MP4 is still pending capture and release attachment.
 

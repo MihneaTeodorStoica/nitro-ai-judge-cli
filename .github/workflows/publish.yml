@@ -7,6 +7,14 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions: {}
+
+# Keep the stable registry, PyPI, and release decisions in one serialized run.
+concurrency:
+  group: ${{ github.ref_type == 'tag' && 'naij-stable-publication' || github.run_id }}
+  cancel-in-progress: false
+  queue: max
+
 env:
   MANAGER_IMAGE: ghcr.io/mihneateodorstoica/naij-play-manager
 
@@ -27,7 +35,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install CLI and manager test dependencies
-        run: python -m pip install ".[manager]" "jsonschema>=4,<5" "openapi-spec-validator>=0.7,<1"
+        run: python -m pip install . "jsonschema>=4,<5" "openapi-spec-validator>=0.7,<1" "PyYAML>=6,<7"
       - name: Run unit and Textual Pilot tests
         run: python -m unittest discover -s tests -v
 
@@ -35,22 +43,30 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      release-version: ${{ steps.release.outputs.version }}
+      release-notes: ${{ steps.release.outputs.notes }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Verify tag and package version agree
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Validate stable tag and matching release notes
+        id: release
+        if: github.ref_type == 'tag'
         shell: bash
         run: |
           VERSION="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
-          test "${GITHUB_REF_NAME}" = "v${VERSION}"
+          python scripts/release_policy.py validate "$GITHUB_REF_NAME" "$VERSION"
       - name: Build and check CLI distributions
         run: |
           python -m pip install --upgrade build twine
           python -m build
           python -m twine check dist/*
+      - name: Verify wheel and sdist metadata and assets
+        env:
+          NAIJ_VERIFY_DIST: "1"
+        run: python -m unittest discover -s tests -p test_packaging.py -v
       - name: Install and smoke-test wheel
         shell: bash
         run: |
@@ -70,6 +86,7 @@ jobs:
         with:
           name: python-package-distributions
           path: dist/
+          overwrite: true
 
   manager-build:
     runs-on: ubuntu-latest
@@ -79,18 +96,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
-      - name: Build manager image
+      - name: Build native AMD64 manager image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: manager/Dockerfile
+          platforms: linux/amd64
           load: true
           tags: naij-play-manager:ci
-      - name: Smoke-test image tools and entrypoint
-        run: |
-          docker run --rm --entrypoint docker naij-play-manager:ci compose version
-          docker run --rm --entrypoint python naij-play-manager:ci -c "import aiohttp, nitro_ai_judge_cli.manager"
-      - name: Build and smoke-test ARM64 manager image under QEMU
+      - name: Build ARM64 manager image under QEMU
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -98,31 +112,35 @@ jobs:
           platforms: linux/arm64
           load: true
           tags: naij-play-manager:ci-arm64
-      - name: Smoke-test ARM64 image tools and entrypoint
-        run: |
-          docker run --rm --platform linux/arm64 --entrypoint docker naij-play-manager:ci-arm64 compose version
-          docker run --rm --platform linux/arm64 --entrypoint python naij-play-manager:ci-arm64 -c "import aiohttp, nitro_ai_judge_cli.manager"
-      - name: Start ARM64 entrypoint and verify health and identity (emulated)
+      - name: Verify native and emulated Compose, imports, and manager entrypoint
         shell: bash
         run: |
-          TOKEN_FILE="$(mktemp)"
-          chmod 600 "$TOKEN_FILE"
-          openssl rand -hex 32 > "$TOKEN_FILE"
-          CID=""
-          trap 'test -z "$CID" || docker rm -f "$CID"; rm -f "$TOKEN_FILE"' EXIT
-          CID="$(docker run -d --platform linux/arm64 \
-            -v /var/run/docker.sock:/var/run/docker.sock \
-            -v "$TOKEN_FILE":/run/naij-token:ro \
-            -e NAIJ_MANAGER_API_TOKEN_FILE=/run/naij-token \
-            naij-play-manager:ci-arm64)"
-          for attempt in $(seq 1 45); do
-            if timeout 15s docker exec "$CID" python -c "import json, urllib.request; base='http://localhost:51123/nitro/api/v1/'; assert json.load(urllib.request.urlopen(base+'health', timeout=3))['status']=='healthy'; info=json.load(urllib.request.urlopen(base+'info', timeout=3)); assert info['api_version']==1; assert info['identity']=='naij-play-manager'"; then
-              exit 0
-            fi
-            sleep 2
-          done
-          docker logs "$CID"
-          exit 1
+          smoke() (
+            PLATFORM="$1"
+            IMAGE="$2"
+            docker run --rm --platform "$PLATFORM" --entrypoint docker "$IMAGE" compose version
+            docker run --rm --platform "$PLATFORM" --entrypoint python "$IMAGE" -c "import aiohttp, nitro_ai_judge_cli.manager"
+
+            TOKEN_FILE="$(mktemp)"
+            CID=""
+            trap 'test -z "$CID" || docker rm -f "$CID"; rm -f "$TOKEN_FILE"' EXIT
+            openssl rand -hex 32 > "$TOKEN_FILE"
+            CID="$(docker run -d --platform "$PLATFORM" \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              -v "$TOKEN_FILE":/run/naij-token:ro \
+              -e NAIJ_MANAGER_API_TOKEN_FILE=/run/naij-token \
+              "$IMAGE")"
+            for attempt in $(seq 1 45); do
+              if timeout 15s docker exec "$CID" python -c "import json, urllib.request; base='http://localhost:51123/nitro/api/v1/'; assert json.load(urllib.request.urlopen(base+'health', timeout=3))['status']=='healthy'; info=json.load(urllib.request.urlopen(base+'info', timeout=3)); assert info['api_version']==1; assert info['identity']=='naij-play-manager'"; then
+                exit 0
+              fi
+              sleep 2
+            done
+            docker logs "$CID"
+            exit 1
+          )
+          smoke linux/amd64 naij-play-manager:ci
+          smoke linux/arm64 naij-play-manager:ci-arm64
 
   docker-integration:
     runs-on: ubuntu-latest
@@ -134,7 +152,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install ".[manager]"
+      - run: python -m pip install .
       - run: docker build -f manager/Dockerfile -t naij-play-manager:dev .
       - name: Run opt-in Docker manager integration
         env:
@@ -143,7 +161,7 @@ jobs:
         run: python -m unittest discover -s tests/integration -v
 
   edge:
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [host-test, build, manager-build, docker-integration]
     runs-on: ubuntu-latest
     permissions:
@@ -165,18 +183,28 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ env.MANAGER_IMAGE }}:edge
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
           annotations: |
+            index,manifest:org.opencontainers.image.revision=${{ github.sha }}
             index,manifest:org.opencontainers.image.description=Nitro AI Judge Play manager: manages persistent local competition workspaces and Jupyter environments.
 
   manager-publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.ref_type == 'tag'
     needs: [host-test, build, manager-build, docker-integration]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
+    env:
+      RELEASE_VERSION: ${{ needs.build.outputs.release-version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -184,41 +212,34 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Resolve immutable and mutable tags
-        id: version
-        shell: bash
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          MINOR="$(echo "${VERSION}" | cut -d. -f1-2)"
-          echo "version=${VERSION}" >>"${GITHUB_OUTPUT}"
-          echo "minor=${MINOR}" >>"${GITHUB_OUTPUT}"
-      - name: Refuse to overwrite the immutable exact tag
-        shell: bash
-        run: |
-          if docker buildx imagetools inspect "${MANAGER_IMAGE}:${{ steps.version.outputs.version }}" >/dev/null 2>&1; then
-            echo "Immutable manager tag already exists" >&2
-            exit 1
-          fi
+      - name: Check whether the exact image can be reused
+        id: exact
+        env:
+          SOURCE_REVISION: ${{ github.sha }}
+        run: python scripts/release_policy.py inspect-image "$MANAGER_IMAGE:$RELEASE_VERSION" "$SOURCE_REVISION"
       - name: Publish immutable multi-architecture image
+        if: steps.exact.outputs.exists == 'false'
         uses: docker/build-push-action@v6
         with:
           context: .
           file: manager/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ${{ env.MANAGER_IMAGE }}:${{ steps.version.outputs.version }}
+          tags: ${{ env.MANAGER_IMAGE }}:${{ env.RELEASE_VERSION }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.RELEASE_VERSION }}
           annotations: |
+            index,manifest:org.opencontainers.image.revision=${{ github.sha }}
+            index,manifest:org.opencontainers.image.version=${{ env.RELEASE_VERSION }}
             index,manifest:org.opencontainers.image.description=Nitro AI Judge Play manager: manages persistent local competition workspaces and Jupyter environments.
-      - name: Update mutable release tags after exact image succeeds
-        shell: bash
-        run: |
-          docker buildx imagetools create \
-            --tag "${MANAGER_IMAGE}:${{ steps.version.outputs.minor }}" \
-            --tag "${MANAGER_IMAGE}:stable" \
-            "${MANAGER_IMAGE}:${{ steps.version.outputs.version }}"
+      - name: Promote mutable manager tags without rollback
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/release_policy.py promote-image "$MANAGER_IMAGE" "$GITHUB_REF_NAME"
 
   publish-pypi:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.ref_type == 'tag'
     needs: manager-publish
     runs-on: ubuntu-latest
     permissions:
@@ -232,23 +253,24 @@ jobs:
           name: python-package-distributions
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
 
   github-release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [manager-publish, publish-pypi]
+    if: github.ref_type == 'tag'
+    needs: [build, publish-pypi]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Publish GitHub release after package publication
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          NOTES="docs/release-notes-${GITHUB_REF_NAME#v}.md"
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release edit "${GITHUB_REF_NAME}" --notes-file "$NOTES" --latest
-          else
-            gh release create "${GITHUB_REF_NAME}" --notes-file "$NOTES" --verify-tag --latest
-          fi
+          RELEASE_NOTES: ${{ needs.build.outputs.release-notes }}
+        run: python scripts/release_policy.py publish-release "$GITHUB_REF_NAME" "$RELEASE_NOTES"
