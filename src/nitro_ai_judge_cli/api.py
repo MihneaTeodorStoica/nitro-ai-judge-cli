@@ -263,6 +263,7 @@ def request(
     timeout: int = 30,
     base_url: str = BASE_URL,
     output: Any = None,
+    text_only: bool = False,
     follow_redirects: bool = True,
     response_cookies: list[str] | None = None,
 ) -> tuple[int, bytes, dict[str, str]]:
@@ -302,7 +303,7 @@ def request(
                 raw_headers = resp.headers
                 response_headers = dict(raw_headers.items())
                 from .transfers import receive
-                body = receive(resp, status, response_headers, output)
+                body = receive(resp, status, raw_headers, output, text_only=text_only)
         except urllib_error.HTTPError as exc:
             try:
                 with exc:

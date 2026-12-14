@@ -506,6 +506,48 @@ class CompletionTests(unittest.TestCase):
         context = self.context()
         self.assertEqual(completion.candidates(["submission", "abc"], context), [])
 
+    def test_download_categories_keep_scoped_wire_spelling(self) -> None:
+        context = self.context()
+        context["cache"]["task_files"] = {
+            "Acme/Open/TaskOne": [
+                {"key": "statement"}, {"key": "custom_archive"}, {"key": "Custom-Data"},
+                {"key": "custom-data"}, {"key": "ground_truth"}, {"key": "../unsafe"},
+            ],
+            "Acme/Open/2": [{"key": "Other-Data"}],
+        }
+
+        self.assertEqual(
+            completion.candidates(["download-data", "-c", "custom-"], context),
+            ["Custom-Data", "custom-data"],
+        )
+        self.assertEqual(
+            completion.candidates(
+                ["download-data", "-c", "starter-kit", "-c", "Custom-Data", "-c", ""], context
+            ),
+            ["custom-data", "statement"],
+        )
+        self.assertEqual(
+            completion.candidates(["download-data", "2", "-c", ""], context),
+            ["Other-Data"],
+        )
+        self.assertEqual(
+            completion.candidates(["download-data", "2", "-c", "custom-"], context),
+            [],
+        )
+
+    def test_clearing_tasks_removes_scoped_file_completions(self) -> None:
+        context = self.context()
+        context["cache"]["task_files"] = {"Acme/Open/TaskOne": [{"key": "Custom-Data"}]}
+        state.save_context(context)
+        self.assertEqual(completion.candidates(["download-data", "-c", "custom-"], context), ["Custom-Data"])
+
+        state.clear_cache("tasks")
+
+        self.assertEqual(
+            completion.candidates(["download-data", "-c", "custom-"], state.load_context()),
+            [],
+        )
+
     def test_used_options_and_repeatable_categories_are_filtered(self) -> None:
         context = self.context()
         values = completion.candidates(

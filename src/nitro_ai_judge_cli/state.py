@@ -424,6 +424,8 @@ def clear_cache(kind: str = "all") -> None:
             cache.clear()
         else:
             cache.pop(kind, None)
+            if kind == "tasks":
+                cache.pop("task_files", None)
 
     mutate_context(clear)
 

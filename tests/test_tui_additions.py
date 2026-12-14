@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from textual.widgets import Button, Input, ListView, Static
+from textual.widgets import Button, Input, ListView, SelectionList, Static
 
 import test_tui as _tui_tests
 
@@ -114,9 +114,9 @@ class TUIPilotAdditionsTests(unittest.IsolatedAsyncioTestCase):
                 app.screen.query_one("#submit-source", Input).value = "solution.py"
                 await pilot.press("enter", "enter", "enter")
                 await pilot.pause(.2)
-                self.assertIsInstance(app.screen, tui.SubmissionOutputScreen)
-                panel = app.screen.query_one("#submission-output-dialog")
-                self.assertEqual(str(panel.query_one("#prejudging-output", Static).content), output)
+                self.assertIsInstance(app.screen, tui.TextReportScreen)
+                panel = app.screen.query_one("#report-dialog")
+                self.assertEqual(str(panel.query_one("#report-content", Static).content), output)
                 await pilot.press("pagedown")
                 await pilot.pause(.2)
                 self.assertGreater(panel.scroll_y, 0)
@@ -137,27 +137,79 @@ class TUIPilotAdditionsTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Contestant Cloud pre-judging", str(app.query_one("#status-line", Static).content))
                 submit.assert_not_called()
 
-    async def test_download_warning_is_visible_in_tui_status(self) -> None:
+    async def test_download_summary_shows_all_retained_paths_and_keeps_clean_success_short(self) -> None:
         self.cache_selection()
+        clean = {"category": "statement", "path": str(self.root / "statement.md")}
+        retained = [
+            {"category": "train_data", "path": str(self.root / "train.zip"),
+             "warning": "Unsafe member refused\n" + "detail line\n" * 24},
+            {"category": "Custom-Data", "path": str(self.root / "custom.zip"),
+             "warning": "Compression ratio exceeds limit"},
+        ]
         with (
             self.auth_patches(contests=[CONTEST], tasks=TASKS),
-            patch.object(
-                tui,
-                "download_task_data",
-                return_value=[{"category": "data", "warning": "checksum skipped"}],
-            ) as download,
+            patch.object(tui, "download_task_data", side_effect=[[*retained, clean], [clean]]) as download,
         ):
             app = tui.NitroTUI()
-            async with app.run_test(size=(110, 30)) as pilot:
+            async with app.run_test(size=(60, 20)) as pilot:
                 await pilot.pause(0.2)
-                await app.perform_download(
-                    tui.DownloadRequest(["data"], str(self.root), None)
-                )
-                self.assertIn(
-                    "checksum skipped",
-                    str(app.query_one("#status-line", Static).content),
-                )
-                download.assert_called_once()
+                await app.perform_download(tui.DownloadRequest(["train_data", "Custom-Data", "statement"], str(self.root), None))
+                await pilot.pause()
+                self.assertIsInstance(app.screen, tui.TextReportScreen)
+                report = app.screen.query_one("#report-dialog")
+                summary = str(report.query_one("#report-content", Static).content)
+                for path in [*retained, clean]:
+                    self.assertIn(path["path"], summary)
+                self.assertIn("Unsafe member refused", summary)
+                self.assertIn("Compression ratio exceeds limit", summary)
+                self.assertEqual(summary.count("Extraction skipped"), 2)
+                await pilot.press("pagedown")
+                await pilot.pause(.2)
+                self.assertGreater(report.scroll_y, 0)
+                await pilot.press("escape")
+
+                await app.perform_download(tui.DownloadRequest(["statement"], str(self.root), None))
+                self.assertNotIsInstance(app.screen, tui.TextReportScreen)
+                self.assertIn("Downloaded 1 item(s).", str(app.query_one("#status-line", Static).content))
+                self.assertEqual(download.call_count, 2)
+
+    async def test_data_and_download_use_exact_scoped_cached_categories_offline(self) -> None:
+        self.cache_selection()
+        state.update_cache("task_files", "org/contest/backend-7", [{"key": "custom_archive"}, {"key": "Custom-Data"}])
+        state.update_cache("task_files", "org/contest/backend-9", [{"key": "Other-Task-Only"}])
+        with (
+            self.auth_patches(contests=[CONTEST], tasks=TASKS),
+            patch.object(tui, "load_task_file_categories", side_effect=RuntimeError("offline")),
+        ):
+            app = tui.NitroTUI()
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(.2)
+                await pilot.press("2")
+                data = str(app.query_one("#data-content", Static).content)
+                self.assertIn("Cached task data", data)
+                self.assertIn("Starter kit", data)
+                self.assertIn("Custom-Data", data)
+                self.assertNotIn("Other-Task-Only", data)
+                await pilot.press("d")
+                self.assertEqual(app.screen.query_one("#download-categories", SelectionList).selected,
+                                 ["custom_archive", "Custom-Data"])
+                await pilot.press("escape")
+
+    async def test_file_permission_refusal_hides_previously_cached_downloads(self) -> None:
+        self.cache_selection()
+        state.update_cache("task_files", "org/contest/backend-7", [{"key": "train_data"}])
+        with (
+            self.auth_patches(contests=[CONTEST], tasks=TASKS),
+            patch.object(tui, "load_task_file_categories", side_effect=tui.TaskFilePermissionError("restricted")),
+        ):
+            app = tui.NitroTUI()
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(.2)
+                await pilot.press("2", "d")
+                self.assertNotIsInstance(app.screen, tui.DownloadScreen)
+                data = str(app.query_one("#data-content", Static).content)
+                self.assertNotIn("Train data", data)
+                self.assertIn("No downloadable data", data)
 
     async def test_offline_submission_rows_and_selected_detail_survive_rerender(self) -> None:
         self.cache_selection()

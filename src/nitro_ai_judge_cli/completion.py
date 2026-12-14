@@ -305,9 +305,9 @@ def _selected_option_values(words: list[str], aliases: set[str]) -> set[str]:
     selected: set[str] = set()
     for index, word in enumerate(words):
         if word in aliases and index + 1 < len(words):
-            selected.add(words[index + 1].casefold())
+            selected.add(words[index + 1])
         elif "=" in word and word.split("=", 1)[0] in aliases:
-            selected.add(word.split("=", 1)[1].casefold())
+            selected.add(word.split("=", 1)[1])
     return selected
 
 
@@ -325,10 +325,17 @@ def _value_candidates(
     ):
         return None
     if previous in {"--category", "-c"}:
-        selected = _selected_option_values(words[:-1], {"--category", "-c"})
-        return _matches(
-            (item for item in category_values if item.casefold() not in selected),
-            prefix,
+        from .contests import normalize_task_file_category
+        selected = set()
+        for value in _selected_option_values(words[:-1], {"--category", "-c"}):
+            try:
+                selected.add(normalize_task_file_category(value))
+            except ValueError:
+                continue
+        lowered = prefix.casefold()
+        return sorted(
+            (item for item in category_values if item not in selected and item.casefold().startswith(lowered)),
+            key=lambda item: (item.casefold(), item),
         )
     if previous in {"--mode", "-m"}:
         modes = ("partial", "complete") if command == "submission" else ("partial", "complete", "both")
@@ -447,7 +454,7 @@ def _fill_cache(
     if scope is None:
         return context
     kind, key, target = scope
-    if kind != "submissions" and _cache_contains(context, kind, key):
+    if kind not in {"submissions", "task_files"} and _cache_contains(context, kind, key):
         return context
     try:
         from .api import ensure_fresh_state, get_auth
@@ -478,7 +485,8 @@ def _fill_cache(
         elif kind == "tasks":
             items = load_tasks(cookies, bearer, target[0], target[1])
         elif kind == "task_files":
-            items = [{"key": key} for key in load_task_file_categories(cookies, bearer, *target)]
+            load_task_file_categories(cookies, bearer, *target)
+            return load_context()
         else:
             username = get_username(auth_state)
             if not username:
@@ -602,7 +610,7 @@ def candidates(
     if command == "download-data" and arguments and arguments[-1] in {"--category", "-c"}:
         try:
             from .cli import _resolve_task_target
-            from .contests import find_task, normalize_task_file_category
+            from .contests import cached_task_file_categories, find_task
             org, comp, task_id, inherited = _resolve_task_target(_positionals(command, arguments[:-1]), context)
             if not inherited:
                 if not supplied_context:
@@ -611,11 +619,13 @@ def candidates(
                 if not task:
                     raise ValueError("No task")
                 task_id = str(task["id"])
-            key = f"{org}/{comp}/{task_id}"
-            if not supplied_context:
+            cached = cached_task_file_categories(org, comp, task_id, context=context)
+            if cached is None and not supplied_context:
+                key = f"{org}/{comp}/{task_id}"
                 context = _fill_cache(context, ("task_files", key, (org, comp, task_id)))
-            for item in context.get("cache", {}).get("task_files", {}).get(key, []):
-                category_values.append(normalize_task_file_category(item["key"]))
+                cached = cached_task_file_categories(org, comp, task_id, context=context)
+            if cached is not None:
+                category_values = cached
         except (ValueError, KeyError, TypeError):
             pass
     value_candidates = _value_candidates(command, arguments, prefix, action, category_values)

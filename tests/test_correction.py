@@ -13,6 +13,7 @@ import threading
 import unittest
 from unittest.mock import patch, MagicMock
 from urllib.parse import parse_qs, urlsplit
+import zipfile
 
 from nitro_ai_judge_cli import api, cli, completion, contests, state, submissions
 from nitro_ai_judge_cli import json_output
@@ -26,21 +27,30 @@ from nitro_ai_judge_cli.play_protocol import BASE_PATH
 class StreamingTests(unittest.TestCase):
     def test_large_receive_is_bounded_and_checks_truncation(self):
         class Response:
+            chunk = b'x' * CHUNK
+
             def __init__(self, size): self.remaining = size
             def read(self, size):
-                self.asserted_size = size
                 if not 0 < size <= CHUNK: raise AssertionError(size)
-                value = b'x' * min(size, self.remaining)
+                value = self.chunk[:min(size, self.remaining)]
                 self.remaining -= len(value)
                 return value
         class Sink:
             count = 0
-            def write(self, value): self.count += len(value)
+            def write(self, value):
+                self.count += len(value)
+                return len(value)
         sink = Sink()
         self.assertEqual(receive(Response(64*1024*1024), 200, {}, sink), b'')
         self.assertEqual(sink.count, 64*1024*1024)
         with self.assertRaisesRegex(OSError, 'Incomplete'):
             receive(Response(5), 200, {'Content-Length': '10'}, Sink())
+        with self.assertRaisesRegex(OSError, 'Content-Length mismatch'):
+            receive(Response(5), 200, {'Content-Length': '4'}, Sink())
+        from nitro_ai_judge_cli.transfers import ERROR_LIMIT, RESPONSE_LIMIT
+        self.assertEqual(len(receive(Response(2 * ERROR_LIMIT), 403, {})), ERROR_LIMIT)
+        with self.assertRaisesRegex(OSError, 'Response too large'):
+            receive(Response(RESPONSE_LIMIT + 1), 200, {})
 
     def test_successful_html_pages_are_not_truncated_to_error_preview_limit(self):
         body = b'<html>' + b'x' * (3*CHUNK)
@@ -81,6 +91,78 @@ class StreamingTests(unittest.TestCase):
             self.assertEqual(api.request('/missing', output=sink)[0], 404)
         self.assertEqual(sink.getvalue(), b'')
 
+    def test_successful_http_envelopes_never_write_file_body(self):
+        from tests.test_api import _Response
+
+        class FragmentedResponse(_Response):
+            def read(self, size=-1):
+                return super().read(min(size, 3))
+
+        cases = (
+            (b'\xef\xbb\xbf  <HTML>login required</HTML>', {}),
+            (b'anything', {'Content-Type': 'text/html; charset=utf-8'}),
+            (b'{"statusCode":403,"message":"Denied"}', {'Content-Type': 'application/octet-stream'}),
+            (b'{"error":"Denied"}', {}),
+            (b'<?xml version="1.0"?><Error><Code>AccessDenied</Code></Error>', {}),
+            (b'{}', {'Content-Type': 'application/problem+json'}),
+        )
+        for body, headers in cases:
+            with self.subTest(body=body):
+                sink = io.BytesIO()
+                with patch.object(api, '_open_once', return_value=FragmentedResponse(200, body, headers)):
+                    status, error, _ = api.request('/file', output=sink)
+                self.assertEqual(status, 0)
+                self.assertIn(b'instead of a task file', error)
+                self.assertEqual(sink.getvalue(), b'')
+
+    def test_raw_dispatch_sends_resolution_errors_only_to_stderr(self):
+        for targets, expected in (([], "no task selected"), (["org/contest", "8"], "task '8' was not found")):
+            with self.subTest(targets=targets):
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    patch.object(cli, 'require_auth', return_value=({}, ('', ''), 'token')),
+                    patch.object(cli, 'load_context', return_value={}),
+                    patch.object(cli, 'load_tasks', return_value=[]),
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                ):
+                    code = cli.main(['download-data', '-c', 'train_data', '-o', '-', *targets])
+                self.assertEqual(code, 1)
+                self.assertEqual(out.getvalue(), '')
+                self.assertIn(expected, err.getvalue())
+
+    def test_raw_dispatch_fails_on_truncation_or_broken_pipe_without_alternate_body(self):
+        from tests.test_api import _Response
+
+        class ClosedPipe(io.BytesIO):
+            def write(self, value):
+                raise BrokenPipeError('closed pipe')
+
+        class Stdout(io.StringIO):
+            def __init__(self, sink):
+                super().__init__()
+                self.buffer = sink
+
+        for sink, expected in ((io.BytesIO(), 'Content-Length mismatch'), (ClosedPipe(), 'closed pipe')):
+            with self.subTest(expected=expected):
+                out, err = Stdout(sink), io.StringIO()
+                with (
+                    patch.object(cli, 'require_auth', return_value=({}, ('', ''), 'token')),
+                    patch.object(cli, 'load_context', return_value={}),
+                    patch.object(cli, '_resolve_task_reference', return_value=('73', '1')),
+                    patch.object(api, '_open_once', return_value=_Response(
+                        200, b'partial', {'Content-Length': '20'},
+                    )) as fetch,
+                    contextlib.redirect_stdout(out),
+                    contextlib.redirect_stderr(err),
+                ):
+                    code = cli.main(['download-data', '-c', 'train_data', '-o', '-', 'org/contest', '1'])
+                self.assertEqual(code, 1)
+                self.assertEqual(out.getvalue(), '')
+                self.assertEqual(sink.getvalue(), b'' if isinstance(sink, ClosedPipe) else b'partial')
+                self.assertIn(expected, err.getvalue())
+                fetch.assert_called_once()
+
 
 class JSONTests(unittest.TestCase):
     def setUp(self):
@@ -102,6 +184,14 @@ class JSONTests(unittest.TestCase):
                 schema = json.loads((Path(__file__).parents[1]/'docs/json-output.schema.json').read_text())
                 jsonschema.validate(json.loads(out.getvalue()), schema)
         return result, out.getvalue(), err.getvalue()
+
+    def invoke_raw(self, words):
+        binary_stdout, stderr = io.BytesIO(), io.StringIO()
+        with io.TextIOWrapper(binary_stdout, encoding="utf-8") as stdout:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = cli.main(words)
+            stdout.flush()
+            return code, binary_stdout.getvalue(), stderr.getvalue()
 
     def test_readonly_command_matrix(self):
         state.set_contest({'organizationSlug':'org','competitionSlug':'contest'})
@@ -144,7 +234,12 @@ class JSONTests(unittest.TestCase):
         submissions_route = f"{task_route}/submissions"
         detail = f"/api/submission/{sid}"
         requests = []
-        task = {"id": 73, "title": "Fixtures", "statement": "A task",
+        raw_statement = "A task\n\nzăpadă \n"
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            archive.writestr("data/example.txt", raw_statement)
+        fixture_zip = stream.getvalue()
+        task = {"id": 73, "title": "Fixtures", "statement": raw_statement,
                 "hasPreJudgingScript": False, "publishTestDataDuringCompetition": True,
                 "finalSubmissionLimit": 2}
         cloud_task = {"id": 77, "title": "Cloud only", "hasPreJudgingScript": True}
@@ -164,6 +259,7 @@ class JSONTests(unittest.TestCase):
                 requests.append((self.command, path, query, authorization, incoming))
                 headers = {}
                 status = 200
+                binary = False
                 if path == "/api/auth/login":
                     response = {"accessToken": expired, "refreshToken": "first-refresh"}
                     headers["x-username"] = "tester"
@@ -175,6 +271,15 @@ class JSONTests(unittest.TestCase):
                     response = task_list
                 elif path == task_route:
                     response = task
+                elif path == f"{task_route}/contestantFiles":
+                    response = ["Custom-Data", "sample_output", "ground_truth", "pre_judging_script"]
+                elif path in {f"{task_route}/file", "/api/task/73/file-content"}:
+                    category = query.get("file_category", [""])[0]
+                    if category == "Custom-Data":
+                        binary, response = True, fixture_zip
+                        headers["Content-Disposition"] = 'attachment; filename="bundle.zip"'
+                    else:
+                        status, response = 403, {"message": "File not available"}
                 elif path == f"{competition}/task/74":
                     status, response = 403, {"message": "Task is not accessible"}
                 elif path == f"{competition}/task/76":
@@ -201,9 +306,9 @@ class JSONTests(unittest.TestCase):
                     response = {}
                 else:
                     status, response = 404, {"message": "Unsupported fixture route"}
-                payload = json.dumps(response).encode()
+                payload = response if binary else json.dumps(response).encode()
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", "application/zip" if binary else "application/json")
                 self.send_header("Content-Length", str(len(payload)))
                 for key, value in headers.items():
                     self.send_header(key, value)
@@ -233,7 +338,21 @@ class JSONTests(unittest.TestCase):
                     run("use", "org/contest", "1")
                     view = run("task", "--json", as_json=True)
                     self.assertEqual((view["number"], view["id"]), (1, 73))
-                    self.assertEqual(view["statement"], "A task")
+                    self.assertEqual(view["statement"], raw_statement)
+                    categories = run("download-data", "--list")
+                    self.assertIn("Custom-Data\t", categories)
+                    self.assertNotIn("ground_truth", categories)
+                    self.assertNotIn("pre_judging_script", categories)
+
+                    def raw_download(category, *global_args):
+                        return self.invoke_raw([*cli_args, *global_args, "download-data", "-c", category, "-o", "-"])
+
+                    self.assertEqual(raw_download("statement"), (0, raw_statement.encode("utf-8"), ""))
+                    self.assertEqual(raw_download("Custom-Data"), (0, fixture_zip, ""))
+                    self.assertEqual(raw_download("Custom-Data", "--submission-proxy"), (0, fixture_zip, ""))
+                    code, output, error = raw_download("sample_output")
+                    self.assertEqual((code, output), (1, b""))
+                    self.assertIn("File not available", error)
                     for number, message in (("2", "Task is not accessible"), ("3", "HTTP 404"), ("4", None)):
                         code, output, error = self.invoke([*cli_args, "task", "org/contest", number, "--json"])
                         self.assertEqual((code, output), (1, ""))
@@ -286,11 +405,24 @@ class JSONTests(unittest.TestCase):
                          [{"scoring_mode": ["partial"]}, {"scoring_mode": ["complete"]}])
         self.assertEqual([entry[1] for entry in requests if entry[1] in {f"{detail}/setFinal", f"{detail}/unsetFinal"}],
                          [f"{detail}/setFinal", f"{detail}/unsetFinal"])
+        downloads = [(entry[1], entry[2]["file_category"]) for entry in requests
+                     if entry[1] in {f"{task_route}/file", "/api/task/73/file-content"}]
+        self.assertEqual(downloads, [
+            (f"{task_route}/file", ["Custom-Data"]),
+            ("/api/task/73/file-content", ["Custom-Data"]),
+            (f"{task_route}/file", ["sample_output"]),
+        ])
         self.assertNotIn(f"{competition}/task/77/submit", [entry[1] for entry in requests])
         upload, = [entry[-1] for entry in requests if entry[1] == f"{task_route}/submit"]
         self.assertIn(b'name="output"; filename="answer.csv"', upload)
         self.assertIn(b"fixture,answer\n", upload)
         self.assertNotIn(b'name="sourceCode"', upload)
+
+    def test_raw_download_without_saved_task_keeps_stdout_empty(self):
+        with patch.object(cli, "require_auth", return_value=({"username": "tester"}, ("", ""), "fixture")):
+            code, out, error = self.invoke_raw(["download-data", "-c", "statement", "-o", "-"])
+        self.assertEqual((code, out), (1, b""))
+        self.assertIn("task", error.casefold())
 
     def test_auth_errors_and_progress_cannot_pollute_json(self):
         with patch.object(cli, 'require_auth', side_effect=lambda: print('login needed')):

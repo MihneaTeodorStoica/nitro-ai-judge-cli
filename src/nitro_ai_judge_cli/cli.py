@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext, redirect_stdout
+from contextlib import redirect_stdout
 import sys
-from typing import Any
+from typing import Any, TextIO
 
 from . import __version__
 from .api import cmd_login, configure_runtime, get_auth, require_auth
@@ -581,13 +581,11 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _dispatch_authenticated(args: argparse.Namespace) -> int:
-    stream_stdout = args.cmd == "download-data" and args.output == "-"
-    if stream_stdout and (not args.category or len(args.category) != 1):
-        print("Error: --output - requires exactly one --category", file=sys.stderr)
+def _dispatch_authenticated(args: argparse.Namespace, *, download_stdout: TextIO | None = None) -> int:
+    if download_stdout is not None and (not args.category or len(args.category) != 1):
+        print("Error: --output - requires exactly one --category")
         return 1
-    with redirect_stdout(sys.stderr) if stream_stdout else nullcontext():
-        auth_data = require_auth()
+    auth_data = require_auth()
     if not auth_data:
         return 1
     state, cookies, bearer = auth_data
@@ -617,9 +615,6 @@ def _dispatch_authenticated(args: argparse.Namespace) -> int:
         try:
             org, comp, task_id, inherited = _resolve_task_target(args.targets, context)
         except ValueError as exc:
-            if stream_stdout:
-                print(f"Error: {exc}", file=sys.stderr)
-                return 1
             return _context_error(exc)
         display_task_id = selected_task_number(context) or task_id
         if not inherited:
@@ -628,7 +623,7 @@ def _dispatch_authenticated(args: argparse.Namespace) -> int:
                     cookies, bearer, org, comp, task_id
                 )
             except RuntimeError as exc:
-                print(f"Error: {exc}", file=sys.stderr if stream_stdout else sys.stdout)
+                print(f"Error: {exc}")
                 return 1
         if args.cmd == "task":
             display = (
@@ -645,6 +640,7 @@ def _dispatch_authenticated(args: argparse.Namespace) -> int:
                 output_path=args.output,
                 force=args.force,
                 list_only=args.list_only,
+                **({"stdout": download_stdout} if download_stdout is not None else {}),
             )
         elif args.cmd == "submit":
             result = cmd_submit(
@@ -665,10 +661,7 @@ def _dispatch_authenticated(args: argparse.Namespace) -> int:
                 username=get_username(state) or None,
             )
         if result and inherited:
-            print(
-                "Hint: refresh the selection with `naij use ORG/COMP TASK`.",
-                file=sys.stderr if stream_stdout else sys.stdout,
-            )
+            print("Hint: refresh the selection with `naij use ORG/COMP TASK`.")
         return result
 
     if args.cmd == "submission":
@@ -874,6 +867,10 @@ def main(argv: list[str] | None = None) -> int:
         if result and inherited:
             print("Hint: refresh the selection with `naij use ORG/COMP`.")
         return result
+    if args.cmd == "download-data" and args.output == "-":
+        stdout = sys.stdout
+        with redirect_stdout(sys.stderr):
+            return _dispatch_authenticated(args, download_stdout=stdout)
     return _dispatch_authenticated(args)
 
 

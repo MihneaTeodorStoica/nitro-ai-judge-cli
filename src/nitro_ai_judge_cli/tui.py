@@ -47,11 +47,14 @@ from .api import (
 )
 from .config import DEFAULT_SUBMISSION_PAGE_SIZE, MAX_PAGINATION_PAGES, runtime
 from .contests import (
+    TaskFilePermissionError,
+    cached_task_file_categories,
     download_task_data,
     load_competitions,
     load_task_file_categories,
     load_task_view,
     load_tasks,
+    task_file_label,
 )
 from .play_manager_client import ManagerClient
 from .play import _migrate_manager_if_needed
@@ -620,7 +623,7 @@ class DownloadScreen(ModalScreen[DownloadRequest | None]):
 
     def compose(self) -> ComposeResult:
         choices = [
-            (category.replace("_", " ").title(), category, True)
+            (task_file_label(category), category, True)
             for category in self.categories
         ]
         with PathFormScroll(id="download-dialog"):
@@ -781,7 +784,7 @@ class SubmitScreen(ModalScreen[SubmitRequest | None]):
         self.dismiss(None)
 
 
-class SubmissionOutputScreen(ModalScreen[None]):
+class TextReportScreen(ModalScreen[None]):
     BINDINGS = [Binding("escape", "close", "Close")]
 
     def __init__(self, title: str, message: str, output: str) -> None:
@@ -791,16 +794,16 @@ class SubmissionOutputScreen(ModalScreen[None]):
         self.output = output
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll(id="submission-output-dialog"):
+        with VerticalScroll(id="report-dialog"):
             yield Label(self.title_text, classes="dialog-title", markup=False)
             if self.message:
                 yield Static(self.message, markup=False)
             if self.output:
-                yield Static(self.output, id="prejudging-output", markup=False)
+                yield Static(self.output, id="report-content", markup=False)
             yield Static("Esc close", classes="dialog-hint")
 
     def on_mount(self) -> None:
-        self.query_one("#submission-output-dialog", VerticalScroll).focus()
+        self.query_one("#report-dialog", VerticalScroll).focus()
 
     def action_close(self) -> None:
         self.dismiss(None)
@@ -1164,6 +1167,11 @@ class NitroTUI(App[int]):
         text-style: bold;
     }
 
+    #status-line.-warning {
+        color: $warning;
+        text-style: bold;
+    }
+
     #too-small {
         display: none;
         height: 1fr;
@@ -1204,7 +1212,7 @@ class NitroTUI(App[int]):
     }
 
     #login-dialog, #confirm-dialog, #help-dialog, #submit-dialog,
-    #download-dialog, #play-dialog, #submission-output-dialog {
+    #download-dialog, #play-dialog, #report-dialog {
         width: 66;
         max-width: 92%;
         height: auto;
@@ -1530,6 +1538,7 @@ class NitroTUI(App[int]):
                 )
                 if self.current_task:
                     self._restore_submission_cache(context)
+                    self._restore_task_file_cache(context)
                     self._render_task_overview(self.current_task)
         self._update_header()
         if self.contests or self.tasks:
@@ -1606,10 +1615,10 @@ class NitroTUI(App[int]):
 
     def set_status(self, message: str, kind: str = "") -> None:
         status = self.query_one("#status-line", Static)
-        status.remove_class("-error", "-success")
+        status.remove_class("-error", "-success", "-warning")
         if kind:
             status.add_class(f"-{kind}")
-        prefix = "[!] " if kind == "error" else ("[OK] " if kind == "success" else "")
+        prefix = "[!] " if kind in {"error", "warning"} else ("[OK] " if kind == "success" else "")
         status.update(prefix + message)
 
     def _update_header(self) -> None:
@@ -1855,10 +1864,10 @@ class NitroTUI(App[int]):
         self._close_entity_filter()
         self.task_generation += 1
         self._clear_submission_context()
-        self.categories = []
-        self.query_one("#data-content", Static).update("Loading task data…")
         self.current_task = task
-        self._restore_submission_cache(set_task(task))
+        context = set_task(task)
+        self._restore_submission_cache(context)
+        self._restore_task_file_cache(context)
         self.active_view = 1
         self.active_pane = "right"
         self._render_task_overview(task)
@@ -2131,6 +2140,26 @@ class NitroTUI(App[int]):
             ):
                 self._network_error("Could not load task", exc)
 
+    def _render_task_files(self, categories: list[str] | None, *, cached: bool = False) -> None:
+        self.categories = categories or []
+        view = self.query_one("#data-content", Static)
+        if categories is None:
+            view.update("Loading task data…")
+            return
+        lines = ["Cached task data" if cached else "Available task data", ""]
+        lines.extend(f"• {task_file_label(category)}" for category in categories)
+        if categories:
+            lines.extend(("", "Press d to choose files and a destination."))
+        else:
+            lines.append("No downloadable data was found.")
+        view.update("\n".join(lines))
+
+    def _restore_task_file_cache(self, context: dict[str, Any]) -> None:
+        contest = selected_contest(context)
+        task = selected_task(context)
+        if contest and task:
+            self._render_task_files(cached_task_file_categories(*contest, task, context=context), cached=True)
+
     @work(group="categories", exclusive=True)
     async def refresh_categories(self) -> None:
         if not self.current_contest or not self.current_task:
@@ -2147,20 +2176,13 @@ class NitroTUI(App[int]):
                 contest_generation, task_generation, org, comp, task_id
             ):
                 return
-            self.categories = categories
-            lines = ["Available task data", ""]
-            lines.extend(
-                f"• {category.replace('_', ' ').title()}"
-                for category in categories
-            )
-            if not categories:
-                lines.append("No downloadable data was found.")
-            lines.extend(("", "Press d to choose files and a destination."))
-            self.query_one("#data-content", Static).update("\n".join(lines))
+            self._render_task_files(categories)
         except Exception as exc:
             if self._task_is_current(
                 contest_generation, task_generation, org, comp, task_id
             ):
+                if isinstance(exc, (TaskFilePermissionError, AuthenticationRequired, AuthenticationRedirect, LoginRequired)):
+                    self._render_task_files([])
                 self._network_error("Could not load task data", exc)
 
     def _update_overview_search(self) -> None:
@@ -3116,17 +3138,7 @@ class NitroTUI(App[int]):
                     force=force,
                     show_progress=False,
                 )
-                warnings = [str(item.get("warning")) for item in results if item.get("warning")]
-                if warnings:
-                    self.set_status(
-                        f"Downloaded {len(results)} item(s), with warning: {warnings[0]}",
-                        "error",
-                    )
-                else:
-                    self.set_status(
-                        f"Downloaded {len(results)} item(s).",
-                        "success",
-                    )
+                self._show_download_results(results)
                 return
             except RuntimeError as exc:
                 if "Refusing to overwrite" in str(exc) and not force:
@@ -3141,6 +3153,30 @@ class NitroTUI(App[int]):
             except Exception as exc:
                 self._network_error("Download failed", exc)
                 return
+
+    def _show_download_results(self, results: list[dict[str, Any]]) -> None:
+        warnings = sum(bool(item.get("warning")) for item in results)
+        saved = sum(bool(item.get("path")) for item in results)
+        if not warnings:
+            self.set_status(f"Downloaded {saved} item(s).", "success")
+            return
+
+        message = f"Downloaded {saved} item(s) · {warnings} warning(s)."
+        self.set_status(message, "warning")
+        sections = []
+        for item in results:
+            lines = [task_file_label(item["category"])]
+            path = item.get("path")
+            warning = item.get("warning")
+            if warning and path and str(path).lower().endswith(".zip") and not item.get("extracted"):
+                lines.extend((f"Archive retained: {path}", "Extraction skipped."))
+            elif path:
+                label = "Extracted to" if item.get("extracted") else "Saved to"
+                lines.append(f"{label}: {path}")
+            if warning:
+                lines.append(f"Warning: {warning}")
+            sections.append("\n".join(lines))
+        self.push_screen(TextReportScreen("Download results", message, "\n\n".join(sections)))
 
     def action_submit(self) -> None:
         if self._entity_filter is not None:
@@ -3197,7 +3233,7 @@ class NitroTUI(App[int]):
                     if isinstance(exc, ProxySubmissionError):
                         message = str(exc)
                         if exc.output or "\n" in message or len(message) > self.size.width - 20:
-                            self.push_screen(SubmissionOutputScreen("Submission refused", message, exc.output))
+                            self.push_screen(TextReportScreen("Submission refused", message, exc.output))
                 return
             else:
                 break
@@ -3233,7 +3269,7 @@ class NitroTUI(App[int]):
             if proxy:
                 script_output = result.get("prejudgingScriptOutput", "")
                 if script_output or "\n" in message or len(message) > self.size.width - 30:
-                    self.push_screen(SubmissionOutputScreen("Submission receipt", message, script_output))
+                    self.push_screen(TextReportScreen("Submission receipt", message, script_output))
         except Exception as exc:
             if self._submission_task_is_current(scope):
                 self._network_error("Submission failed", exc)
