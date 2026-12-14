@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, Iterator
 
 from .config import DEFAULT_PAGE_SIZE, DEFAULT_SUBMISSION_PAGE_SIZE, TASK_FILE_CATEGORIES
 from .state import load_context, selected_contest, selected_submission, selected_task
@@ -131,25 +131,48 @@ def _matches(candidates: Iterable[str], prefix: str) -> list[str]:
     return sorted(matches.values(), key=str.lower)
 
 
-def _filesystem(prefix: str) -> list[str]:
-    expanded = os.path.expanduser(prefix or ".")
-    directory, base = os.path.split(expanded)
-    directory = directory or "."
+def iter_path_matches(
+    value: str,
+    *,
+    directories_only: bool = False,
+    cancelled: Callable[[], bool] | None = None,
+) -> Iterator[str]:
+    """Yield matching names without changing the user-typed parent path."""
+    if "\x00" in value or (cancelled is not None and cancelled()):
+        return
+    if value == "~":
+        yield "~/"
+        return
+
+    directory, base = os.path.split(value)
+    typed_parent = value[: len(value) - len(base)]
+    prefix = base.casefold()
+    separator = (
+        "\\"
+        if os.path.sep == "\\" and typed_parent.rfind("\\") > typed_parent.rfind("/")
+        else "/"
+    )
     try:
-        names = os.listdir(directory)
-    except OSError:
-        return []
-    original_directory = os.path.dirname(prefix)
-    candidates = []
-    for name in names:
-        if not name.lower().startswith(base.lower()):
-            continue
-        path = os.path.join(directory, name)
-        rendered = os.path.join(original_directory, name) if original_directory else name
-        if os.path.isdir(path):
-            rendered += "/"
-        candidates.append(rendered)
-    return sorted(candidates, key=str.lower)
+        with os.scandir(os.path.expanduser(directory) or ".") as entries:
+            for entry in entries:
+                if cancelled is not None and cancelled():
+                    return
+                if not entry.name.casefold().startswith(prefix):
+                    continue
+                try:
+                    is_directory = entry.is_dir()
+                except OSError:
+                    continue
+                if directories_only and not is_directory:
+                    continue
+                rendered = os.path.join(typed_parent, entry.name) if typed_parent else entry.name
+                yield rendered + separator if is_directory else rendered
+    except (OSError, ValueError):
+        return
+
+
+def _filesystem(prefix: str) -> list[str]:
+    return sorted(iter_path_matches(prefix or "."), key=str.lower)
 
 
 def _cached_contests(context: dict[str, Any]) -> list[str]:

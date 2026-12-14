@@ -9,22 +9,44 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from textual.widgets import Button
+from textual.widgets import Button, Input, ListView
 from tests import test_tui as fixtures
 from tests.test_tui import TASKS, FakeManager
-from nitro_ai_judge_cli import cli, tui
-from nitro_ai_judge_cli.tui_paths import complete_path
+from nitro_ai_judge_cli import cli, state, tui
+from nitro_ai_judge_cli.completion import candidates, iter_path_matches
 
 
 class PathAndOutputTests(unittest.TestCase):
-    def test_path_completion_preserves_spaces_and_tilde(self):
+    def test_path_completion_preserves_spelling_and_typed_parent(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"HOME": root, "USERPROFILE": root}):
-            Path(root, "my folder").mkdir()
-            Path(root, "answer.csv").touch()
-            self.assertEqual(complete_path("~/my"), "~/my folder" + os.sep)
-            self.assertEqual(complete_path("~/ans"), "~/answer.csv")
-            self.assertIsNone(complete_path("~/ans", directories_only=True))
-            self.assertIsNone(complete_path("~/missing/path"))
+            folder = Path(root, "My Folder")
+            folder.mkdir()
+            (folder / "answer.csv").touch()
+            self.assertEqual(list(iter_path_matches("~")), ["~/"])
+            self.assertEqual(list(iter_path_matches("~/my")), ["~/My Folder/"])
+            self.assertEqual(list(iter_path_matches("~/My Folder/An")), ["~/My Folder/answer.csv"])
+            self.assertEqual(list(iter_path_matches(str(folder / "An"))), [str(folder / "answer.csv")])
+            self.assertEqual(list(iter_path_matches("~/My Folder/An", directories_only=True)), [])
+            self.assertEqual(list(iter_path_matches("~/missing/path")), [])
+            self.assertEqual(list(iter_path_matches("bad\0path")), [])
+            self.assertIn("./pyproject.toml", iter_path_matches("./PyPro"))
+
+    def test_shell_path_completion_keeps_hidden_only_empty_prefix(self):
+        with tempfile.TemporaryDirectory() as root:
+            cwd = os.getcwd()
+            try:
+                os.chdir(root)
+                Path(".B file").touch()
+                Path(".a directory").mkdir()
+                Path("visible.csv").touch()
+                self.assertEqual(candidates(["submit", "-o", ""], {}), [".a directory/", ".B file"])
+                self.assertEqual(candidates(["submit", "-o", "./V"], {}), ["./visible.csv"])
+            finally:
+                os.chdir(cwd)
+
+    def test_unreadable_directory_does_not_replace_typed_path(self):
+        with patch("nitro_ai_judge_cli.completion.os.scandir", side_effect=PermissionError):
+            self.assertEqual(list(iter_path_matches("not-readable/Ans")), [])
 
     def test_stdout_auth_failure_does_not_contaminate_pipe(self):
         def auth():
@@ -48,6 +70,80 @@ class TUILifecycleTests(unittest.IsolatedAsyncioTestCase):
     tearDown = fixtures.TUIPilotTests.tearDown
     auth_patches = fixtures.TUIPilotTests.auth_patches
     cache_selection = fixtures.TUIPilotTests.cache_selection
+
+    async def test_contest_and_task_filters_preview_complete_then_open(self):
+        contests = [fixtures.CONTEST, fixtures.OTHER_CONTEST]
+        with self.auth_patches(contests=contests, tasks=TASKS):
+            app = tui.NitroTUI(manager_client=FakeManager())
+            async with app.run_test(size=(110, 30)) as pilot:
+                await pilot.pause(0.2)
+                contest_list = app.query_one("#contest-list", ListView)
+                contest_filter = app.query_one("#contest-filter", Input)
+                contest_list.focus()
+                await pilot.press("/", "down")
+                self.assertEqual(contest_list.index, 1)
+                self.assertIsNone(app.current_contest)
+                self.assertIsNone(state.selected_contest())
+                await pilot.press("right")
+                self.assertEqual(contest_filter.value, "other/second")
+                await pilot.press("escape")
+                self.assertEqual(contest_filter.value, "")
+                self.assertEqual(contest_list.index, 0)
+                await pilot.press("/", "enter")
+                self.assertIs(app.focused, contest_list)
+                self.assertIsNone(state.selected_contest())
+                await pilot.press("enter")
+                await pilot.pause(0.2)
+                self.assertEqual(state.selected_contest(), ("org", "contest"))
+
+                task_list = app.query_one("#task-list", ListView)
+                task_filter = app.query_one("#task-filter", Input)
+                await pilot.press("/")
+                task_filter.value = "backend-9"
+                task_filter.cursor_position = len(task_filter.value)
+                await pilot.pause()
+                await pilot.press("right")
+                self.assertEqual(task_filter.value, "2")
+                await pilot.press("enter")
+                self.assertIs(app.focused, task_list)
+                self.assertIsNone(state.selected_task())
+                await pilot.press("enter")
+                await pilot.pause(0.2)
+                self.assertEqual(state.selected_task(), "backend-9")
+
+    async def test_submission_filter_preserves_mode_and_does_not_open_preview(self):
+        self.cache_selection()
+        partial = {"id": "duplicated", "_mode": "partial", "username": "tester", "state": "success"}
+        complete = {**partial, "_mode": "complete", "note": "Match me"}
+        foreign = {**complete, "id": "foreign", "username": "someone else"}
+        with self.auth_patches(tasks=TASKS), patch.object(tui, "load_submission", return_value=complete) as load:
+            app = tui.NitroTUI(manager_client=FakeManager())
+            async with app.run_test(size=(110, 30)) as pilot:
+                await pilot.pause(0.2)
+                app.action_view(3)
+                await pilot.pause(0.2)
+                app.submissions = [partial, complete, foreign]
+                app.current_submission = partial
+                state.set_submission(partial)
+                await app.render_submissions()
+                await pilot.press("/", "down")
+                field = app.query_one("#submission-filter", Input)
+                field.value = "complete"
+                field.cursor_position = len(field.value)
+                await pilot.pause()
+                self.assertEqual(app.visible_submissions, [complete])
+                self.assertEqual(app.submissions, [partial, complete, foreign])
+                self.assertEqual(app.current_submission["_mode"], "partial")
+                load.assert_not_called()
+                await pilot.press("right")
+                self.assertEqual(field.value, "duplicated")
+                await pilot.press("enter")
+                self.assertEqual(app.current_submission["_mode"], "partial")
+                load.assert_not_called()
+                await pilot.press("enter")
+                await pilot.pause(0.2)
+                self.assertEqual(app.current_submission["_mode"], "complete")
+                load.assert_called_once()
 
     async def test_worker_cancellation_finishes_dom_update(self):
         entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()

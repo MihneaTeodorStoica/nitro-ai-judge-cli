@@ -3,7 +3,7 @@ import asyncio
 import threading
 import unittest
 from unittest.mock import patch
-from textual.widgets import Input, Static, Button
+from textual.widgets import Input, OptionList, Static, Button
 from tests import test_tui as fixtures
 from nitro_ai_judge_cli import tui
 
@@ -170,8 +170,107 @@ class TUIRequirements(unittest.IsolatedAsyncioTestCase):
                 field=app.screen.query_one('#submit-output',Input)
                 field.value=str(self.root/'ans'); field.cursor_position=len(field.value)
                 await pilot.pause(.2)
-                await pilot.press('right')
+                suggestions = app.screen.query_one('#submit-output-suggestions', OptionList)
+                self.assertTrue(suggestions.display)
+                await pilot.press('escape')
+                self.assertFalse(suggestions.display)
+                self.assertIsInstance(app.screen, tui.SubmitScreen)
+                await pilot.press('ctrl+space', 'right')
                 self.assertEqual(field.value,str(self.root/'answer.csv'))
                 await pilot.press('tab')
                 self.assertEqual(app.focused.id,'submit-source')
+                await pilot.press('shift+tab')
+                self.assertIs(app.focused, field)
                 await pilot.press('escape')
+
+    async def test_path_fields_use_workspace_spelling_and_allow_new_filename(self):
+        folder = self.root / "My Folder"
+        folder.mkdir()
+        (folder / "answer.csv").touch()
+        (folder / "another.csv").touch()
+        self.cache_selection()
+        with self.auth_patches(tasks=fixtures.TASKS):
+            app = tui.NitroTUI(manager_client=fixtures.FakeManager())
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(.2)
+                app.push_screen(tui.DownloadScreen(["statement"]))
+                await pilot.pause()
+                directory = app.screen.query_one("#download-directory", Input)
+                with patch("nitro_ai_judge_cli.tui_paths.iter_path_matches", side_effect=AssertionError("focus must not scan")):
+                    directory.focus()
+                    await pilot.pause(.2)
+                directory.value = "~/my"
+                directory.cursor_position = len(directory.value)
+                await pilot.pause(.2)
+                await pilot.press("right")
+                self.assertEqual(directory.value, "~/My Folder/")
+                await pilot.press("tab")
+                output = app.screen.query_one("#download-output", Input)
+                self.assertIs(app.focused, output)
+                output.value = "~/My Folder/new download.csv"
+                output.cursor_position = len(output.value)
+                await pilot.pause(.2)
+                await pilot.press("right")
+                self.assertEqual(output.value, "~/My Folder/new download.csv")
+                output.value = "~/My Folder/An"
+                output.cursor_position = len(output.value)
+                await pilot.pause(.2)
+                await pilot.press("down", "right")
+                self.assertEqual(output.value, "~/My Folder/answer.csv")
+                await pilot.press("escape")
+
+                app.push_screen(tui.SubmitScreen())
+                await pilot.pause()
+                source = app.screen.query_one("#submit-source", Input)
+                await pilot.press("tab")
+                self.assertIs(app.focused, source)
+                await pilot.press(*"~/My Folder/An")
+                await pilot.pause(.2)
+                choices = app.screen.query_one("#submit-source-suggestions", OptionList)
+                self.assertTrue(choices.display)
+                await pilot.click(choices, offset=(3, 0))
+                self.assertEqual(source.value, "~/My Folder/another.csv")
+
+    async def test_explicit_blank_scan_is_bounded_and_late_results_do_not_win(self):
+        self.cache_selection()
+        entered, release = threading.Event(), threading.Event()
+
+        def scan(value, *, directories_only=False, cancelled=None):
+            if value == "old":
+                entered.set()
+                if release.wait(5):
+                    yield "old-result"
+            elif value == "new":
+                yield "new-result"
+            elif value == "":
+                for index in range(1100, 0, -1):
+                    yield f"z{index:04d}"
+                yield "answer-after-1000"
+
+        with self.auth_patches(tasks=fixtures.TASKS), patch("nitro_ai_judge_cli.tui_paths.iter_path_matches", side_effect=scan) as enumerate_paths:
+            app = tui.NitroTUI(manager_client=fixtures.FakeManager())
+            async with app.run_test(size=(60, 20)) as pilot:
+                await pilot.pause(.2)
+                app.push_screen(tui.SubmitScreen())
+                await pilot.pause(.2)
+                field = app.screen.query_one("#submit-output", Input)
+                enumerate_paths.assert_not_called()
+                await pilot.press("ctrl+space")
+                await pilot.pause(.2)
+                choices = app.screen.query_one("#submit-output-suggestions", OptionList)
+                self.assertEqual(choices.option_count, 20)
+                await pilot.press("right")
+                self.assertEqual(field.value, "answer-after-1000")
+
+                field.value = "old"
+                field.cursor_position = len(field.value)
+                try:
+                    self.assertTrue(await asyncio.to_thread(entered.wait, 2))
+                    field.value = "new"
+                    field.cursor_position = len(field.value)
+                    await pilot.pause(.2)
+                finally:
+                    release.set()
+                await pilot.pause(.2)
+                await pilot.press("right")
+                self.assertEqual(field.value, "new-result")

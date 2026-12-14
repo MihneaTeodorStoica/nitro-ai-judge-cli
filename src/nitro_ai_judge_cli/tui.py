@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, replace
 import os
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 import webbrowser
 
 from rich.text import Text
@@ -75,7 +75,7 @@ from .submissions import (
     submission_score,
 )
 from .ui import format_datetime_ms
-from .tui_paths import PathInput, expand_path
+from .tui_paths import PathFormScroll, PathInput, expand_path
 
 
 PENDING_STATES = {"created", "in queue", "pending", "processing", "queued", "running"}
@@ -378,9 +378,27 @@ class TUIAuthSession:
 
 
 class EntityItem(ListItem):
-    def __init__(self, entity: dict[str, Any], label: str | Text) -> None:
+    def __init__(
+        self,
+        entity: dict[str, Any],
+        label: str | Text,
+        *,
+        key: tuple[str, ...],
+        completion: str,
+    ) -> None:
         super().__init__(Label(label if isinstance(label, Text) else Text(label)))
         self.entity = entity
+        self.entity_key = key
+        self.completion = completion
+
+
+@dataclass
+class _EntityFilterEdit:
+    field: Input
+    view: ListView
+    original_value: str
+    original_highlight: tuple[str, ...] | None
+    highlight: tuple[str, ...] | None
 
 
 class LoginScreen(ModalScreen[dict[str, Any] | None]):
@@ -518,17 +536,20 @@ class DownloadScreen(ModalScreen[DownloadRequest | None]):
             (category.replace("_", " ").title(), category, True)
             for category in self.categories
         ]
-        with VerticalScroll(id="download-dialog"):
+        with PathFormScroll(id="download-dialog"):
             yield Label("Download task data", classes="dialog-title")
             yield Label("Categories")
             yield SelectionList(*choices, id="download-categories")
             yield Label("Output directory")
-            yield PathInput(value=os.getcwd(), id="download-directory", directories_only=True)
+            yield PathInput(
+                value=os.getcwd(), id="download-directory", directories_only=True
+            ).with_suggestions()
             yield Label("Single-file path (optional; one category only)")
-            yield PathInput(placeholder="/path/to/file", id="download-output")
+            yield PathInput(placeholder="/path/to/file", id="download-output").with_suggestions()
             yield Static("", id="download-error", classes="form-error", markup=False)
             yield Static(
-                "Space toggle · Tab next · Enter on last field download · Esc cancel",
+                "Space toggle · Tab next · Enter on last field download · Esc cancel\n"
+                "Paths: Ctrl+Space list · Up/Down choose · Right/click accept · Esc hide",
                 classes="dialog-hint",
             )
 
@@ -552,9 +573,9 @@ class DownloadScreen(ModalScreen[DownloadRequest | None]):
         categories = list(
             self.query_one("#download-categories", SelectionList).selected
         )
-        directory_value = self.query_one("#download-directory", Input).value.strip()
+        directory_value = self.query_one("#download-directory", Input).value
         directory = expand_path(directory_value) if directory_value else ""
-        output_value = self.query_one("#download-output", Input).value.strip()
+        output_value = self.query_one("#download-output", Input).value
         output = expand_path(output_value) if output_value else None
         error = self.query_one("#download-error", Static)
         if not categories:
@@ -591,14 +612,14 @@ class SubmitScreen(ModalScreen[SubmitRequest | None]):
     ]
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="submit-dialog"):
+        with PathFormScroll(id="submit-dialog"):
             yield Label("Create submission", classes="dialog-title")
             with Horizontal(classes="form-row"):
                 yield Label("Output file")
-                yield PathInput(placeholder="submission.csv", id="submit-output")
+                yield PathInput(placeholder="submission.csv", id="submit-output").with_suggestions()
             with Horizontal(classes="form-row"):
                 yield Label("Source file" if self.source_required else "Source (optional)")
-                yield PathInput(placeholder="solution.py", id="submit-source")
+                yield PathInput(placeholder="solution.py", id="submit-source").with_suggestions()
             with Horizontal(classes="form-row"):
                 yield Label("Note (optional)")
                 yield Input(id="submit-note")
@@ -607,7 +628,8 @@ class SubmitScreen(ModalScreen[SubmitRequest | None]):
                 yield Button("Cancel", id="submit-cancel")
                 yield Button("Submit", id="submit-confirm", variant="success")
             yield Static(
-                "Tab next · Enter submit · Esc cancel",
+                "Tab next · Enter submit · Esc cancel\n"
+                "Paths: Ctrl+Space list · Up/Down choose · Right/click accept · Esc hide",
                 classes="dialog-hint",
             )
 
@@ -630,13 +652,13 @@ class SubmitScreen(ModalScreen[SubmitRequest | None]):
             self.submit()
 
     def submit(self) -> None:
-        output = self.query_one("#submit-output", Input).value.strip()
+        output = self.query_one("#submit-output", Input).value
         if not output:
             self.query_one("#submit-error", Static).update(
                 "[!] Enter an output file."
             )
             return
-        source = self.query_one("#submit-source", Input).value.strip()
+        source = self.query_one("#submit-source", Input).value
         if self.source_required and not source:
             self.query_one("#submit-error", Static).update(
                 "[!] Enter a source file for submission proxy mode."
@@ -774,6 +796,11 @@ class NitroTUI(App[int]):
         Binding("ctrl+d", "quit", "Quit", show=False),
         Binding("question_mark", "help", "Help"),
         Binding("slash", "filter", "Filter"),
+        Binding("up", "move_entity_filter(-1)", "Previous match", show=False, priority=True),
+        Binding("down", "move_entity_filter(1)", "Next match", show=False, priority=True),
+        Binding("right", "complete_entity_filter", "Complete filter", show=False, priority=True),
+        Binding("enter", "accept_entity_filter", "Accept highlight", show=False, priority=True),
+        Binding("escape", "cancel_entity_filter", "Restore filter", show=False, priority=True),
         Binding("r", "refresh", "Refresh"),
         Binding("f", "toggle_final", "Toggle final", show=False),
         Binding("c", "cancel_play", "Cancel operation", show=False),
@@ -1075,11 +1102,12 @@ class NitroTUI(App[int]):
     }
 
     #submit-dialog .form-row {
-        height: 3;
+        height: auto;
     }
 
     #submit-dialog .form-row Label {
         width: 18;
+        height: 3;
         content-align: left middle;
     }
 
@@ -1088,8 +1116,20 @@ class NitroTUI(App[int]):
     }
 
     #submit-dialog .dialog-hint {
-        height: 1;
         margin-top: 0;
+    }
+
+    .path-suggestions {
+        max-height: 4;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+        scrollbar-size-vertical: 1;
+        background: $background;
+    }
+
+    .path-suggestion-count {
+        height: 1;
+        color: $muted;
     }
 
     #download-categories {
@@ -1176,6 +1216,10 @@ class NitroTUI(App[int]):
         self.categories: list[str] = []
         self.submissions: list[dict[str, Any]] = []
         self.visible_submissions: list[dict[str, Any]] = []
+        self._owned_submission_count = 0
+        self._entity_filter: _EntityFilterEdit | None = None
+        self._entity_render_lock = asyncio.Lock()
+        self._rendered_filters: dict[str, str] = {}
         self.current_contest: dict[str, Any] | None = None
         self.current_task: dict[str, Any] | None = None
         self.current_submission: dict[str, Any] | None = None
@@ -1403,6 +1447,8 @@ class NitroTUI(App[int]):
         self.current_submission = None
         self.submissions = []
         self.visible_submissions = []
+        self._owned_submission_count = 0
+        self._rendered_filters.pop("submission-filter", None)
         self.submission_focus = "list"
         self.query_one("#submission-detail", Static).update("Select a submission.")
 
@@ -1457,114 +1503,146 @@ class NitroTUI(App[int]):
             header.append(value, style=style)
         self.query_one("#header-line", Static).update(header)
 
-    async def render_contests(self) -> None:
-        contest_query = self.query_one("#contest-filter", Input).value
-        self.visible_contests = [
-            item
-            for item in self.contests
-            if _matches(
-                f"{item.get('title', '')} {'/'.join(contest_ref(item))}",
-                contest_query,
-            )
-        ]
-        self.query_one("#contest-title", Static).update(
-            f"Contests  {len(self.visible_contests)}/{len(self.contests)}"
+    @staticmethod
+    def _highlight_key(view: ListView) -> tuple[str, ...] | None:
+        item = view.highlighted_child
+        return item.entity_key if isinstance(item, EntityItem) else None
+
+    @staticmethod
+    def _highlight_entity(view: ListView, key: tuple[str, ...] | None) -> None:
+        view.index = 0 if key is None else next(
+            (
+                index
+                for index, item in enumerate(view.children)
+                if isinstance(item, EntityItem) and item.entity_key == key
+            ),
+            0,
         )
-        contest_view = self.query_one("#contest-list", ListView)
-        await _finish_dom_update(contest_view.clear())
-        if self.visible_contests:
-            await _finish_dom_update(contest_view.extend(
-                EntityItem(item, contest_label(item))
-                for item in self.visible_contests
-            ))
-            selected_ref = (
-                contest_ref(self.current_contest) if self.current_contest else None
+
+    async def _render_entity_list(
+        self,
+        name: str,
+        query: str,
+        items: Iterable[EntityItem],
+        selected: tuple[str, ...] | None,
+    ) -> EntityItem | None:
+        view = self.query_one(f"#{name}-list", ListView)
+        previous = self._highlight_key(view)
+
+        async def replace_items() -> None:
+            await view.clear()
+            await view.extend(items)
+            edit = self._entity_filter
+            if edit is not None and edit.view is view:
+                self._highlight_entity(view, edit.highlight)
+                edit.highlight = self._highlight_key(view) or edit.highlight
+            else:
+                self._highlight_entity(view, (previous or selected) if query else selected)
+            self._rendered_filters[f"{name}-filter"] = query
+
+        # A cancelled render must not leave the list between clear and mount.
+        await _finish_dom_update(replace_items())
+        item = view.highlighted_child
+        return item if isinstance(item, EntityItem) else None
+
+    @staticmethod
+    def _contest_item(contest: dict[str, Any]) -> EntityItem:
+        reference = contest_ref(contest)
+        return EntityItem(
+            contest,
+            contest_label(contest),
+            key=reference,
+            completion="/".join(reference),
+        )
+
+    async def render_contests(self) -> None:
+        async with self._entity_render_lock:
+            query = self.query_one("#contest-filter", Input).value
+            self.visible_contests = [
+                item
+                for item in self.contests
+                if _matches(f"{item.get('title', '')} {'/'.join(contest_ref(item))}", query)
+            ]
+            self.query_one("#contest-title", Static).update(
+                f"Contests  {len(self.visible_contests)}/{len(self.contests)}"
             )
-            contest_view.index = next(
-                (
-                    index
-                    for index, item in enumerate(self.visible_contests)
-                    if contest_ref(item) == selected_ref
-                ),
-                0,
+            await self._render_entity_list(
+                "contest",
+                query,
+                (self._contest_item(item) for item in self.visible_contests),
+                contest_ref(self.current_contest) if self.current_contest else None,
             )
 
     async def render_tasks(self) -> None:
-        task_query = self.query_one("#task-filter", Input).value
-        numbered = list(enumerate(self.tasks, 1))
-        visible_numbered = [
-            (number, item)
-            for number, item in numbered
-            if _matches(
-                f"{number} {item.get('title', '')} {item.get('synopsis', '')}",
-                task_query,
+        async with self._entity_render_lock:
+            query = self.query_one("#task-filter", Input).value
+            visible_numbered = [
+                (number, item)
+                for number, item in enumerate(self.tasks, 1)
+                if _matches(
+                    f"{number} {item.get('title', '')} {item.get('synopsis', '')} {item.get('id', '')}",
+                    query,
+                )
+            ]
+            self.visible_tasks = [item for _, item in visible_numbered]
+            self.query_one("#task-title", Static).update(
+                f"Tasks  {len(self.visible_tasks)}/{len(self.tasks)}"
             )
-        ]
-        self.visible_tasks = [item for _, item in visible_numbered]
-        self.query_one("#task-title", Static).update(
-            f"Tasks  {len(self.visible_tasks)}/{len(self.tasks)}"
-        )
-        task_view = self.query_one("#task-list", ListView)
-        await _finish_dom_update(task_view.clear())
-        if self.visible_tasks:
-            await _finish_dom_update(task_view.extend(
-                EntityItem(item, task_label(item, number))
-                for number, item in visible_numbered
-            ))
-            selected_id = (
-                str(self.current_task.get("id")) if self.current_task else None
-            )
-            task_view.index = next(
+            await self._render_entity_list(
+                "task",
+                query,
                 (
-                    index
-                    for index, item in enumerate(self.visible_tasks)
-                    if str(item.get("id")) == selected_id
+                    EntityItem(
+                        item,
+                        task_label(item, number),
+                        key=(str(item.get("id")),),
+                        completion=str(number),
+                    )
+                    for number, item in visible_numbered
                 ),
-                0,
+                (str(self.current_task.get("id")),) if self.current_task else None,
             )
 
     async def render_left(self) -> None:
         await self.render_contests()
         await self.render_tasks()
 
-    @on(Input.Changed, "#contest-filter")
-    def contest_filter_changed(self) -> None:
-        self.render_contests_worker()
+    @on(Input.Changed, "#contest-filter, #task-filter, #submission-filter")
+    async def entity_filter_changed(self, event: Input.Changed) -> None:
+        await self._render_entity_filter(event.input)
 
-    @on(Input.Changed, "#task-filter")
-    def task_filter_changed(self) -> None:
-        self.render_tasks_worker()
-
-    @work(group="left-render", exclusive=True)
-    async def render_left_worker(self) -> None:
-        await self.render_left()
-
-    @work(group="contest-render", exclusive=True)
-    async def render_contests_worker(self) -> None:
-        await self.render_contests()
+    async def _render_entity_filter(self, field: Input) -> None:
+        while True:
+            async with self._entity_render_lock:
+                if self._rendered_filters.get(field.id or "") == field.value:
+                    return
+            if field.id == "contest-filter":
+                await self.render_contests()
+            elif field.id == "task-filter":
+                await self.render_tasks()
+            else:
+                await self.render_submissions(preview=True)
 
     @work(group="task-render", exclusive=True)
     async def render_tasks_worker(self) -> None:
         await self.render_tasks()
 
-    @on(Input.Submitted, "#contest-filter")
-    def contest_filter_submitted(self) -> None:
-        self.query_one("#contest-filter", Input).remove_class("-open")
-        self.query_one("#contest-list", ListView).focus()
-
-    @on(Input.Submitted, "#task-filter")
-    def task_filter_submitted(self) -> None:
-        self.query_one("#task-filter", Input).remove_class("-open")
-        self.query_one("#task-list", ListView).focus()
-
     @on(ListView.Highlighted, "#contest-list")
     def contest_highlighted(self, event: ListView.Highlighted) -> None:
-        if isinstance(event.item, EntityItem) and self.active_pane == "contests":
+        if (
+            isinstance(event.item, EntityItem)
+            and event.item is event.list_view.highlighted_child
+            and self.active_pane == "contests"
+        ):
             self._render_context_preview(event.item.entity, "contests")
 
     @on(ListView.Highlighted, "#task-list")
     def task_highlighted(self, event: ListView.Highlighted) -> None:
-        if isinstance(event.item, EntityItem) and self.active_pane == "tasks":
+        if (
+            isinstance(event.item, EntityItem)
+            and event.item is event.list_view.highlighted_child
+            and self.active_pane == "tasks"
+        ):
             self._render_context_preview(event.item.entity, "tasks")
 
     @on(ListView.Selected, "#contest-list")
@@ -1608,6 +1686,7 @@ class NitroTUI(App[int]):
         self.query_one("#overview", Markdown).update(text)
 
     def open_contest(self, contest: dict[str, Any]) -> None:
+        self._close_entity_filter()
         self._pause_logs()
         self.query_one("#play-log-scroll", VerticalScroll).remove_class("-open")
         self.query_one("#play-operation", Static).update("")
@@ -1631,6 +1710,7 @@ class NitroTUI(App[int]):
         self.refresh_tasks()
 
     def open_task(self, task: dict[str, Any]) -> None:
+        self._close_entity_filter()
         self.task_generation += 1
         self._clear_submission_context()
         self.categories = []
@@ -1663,9 +1743,7 @@ class NitroTUI(App[int]):
 
     def _render_view_nav(self) -> None:
         self._refresh_context_bindings()
-        final = self.query_one("#submission-final", Button)
-        final.disabled = not bool((self.current_submission or {}).get("id"))
-        final.label = "Unset final" if (self.current_submission or {}).get("isFinal") else "Set final"
+        self._update_final_button()
         tabs = self.query_one("#view-nav", Tabs)
         tabs.active = (
             "tab-overview",
@@ -1674,7 +1752,7 @@ class NitroTUI(App[int]):
             "tab-play",
         )[self.active_view - 1]
         count = (
-            f" · {len(self.visible_submissions)}/{len(self.submissions)}"
+            f" · {len(self.visible_submissions)}/{self._owned_submission_count}"
             if self.active_view == 3
             else ""
         )
@@ -1911,10 +1989,6 @@ class NitroTUI(App[int]):
             ):
                 self._network_error("Could not load task data", exc)
 
-    @on(Input.Changed, "#submission-filter")
-    def submission_filter_changed(self) -> None:
-        self.render_submissions_worker()
-
     def _update_overview_search(self) -> None:
         fields = self.query("#overview-filter")
         results = self.query("#overview-search-result")
@@ -1967,10 +2041,21 @@ class NitroTUI(App[int]):
     def overview_filter_submitted(self) -> None:
         self.query_one("#view-overview", VerticalScroll).focus()
 
-    @on(Input.Submitted, "#submission-filter")
-    def submission_filter_submitted(self) -> None:
-        self.query_one("#submission-filter", Input).remove_class("-open")
-        self.query_one("#submission-list", ListView).focus()
+    def _can_toggle_final(self) -> bool:
+        submission = self.current_submission
+        if self._entity_filter is not None or not submission or not submission.get("id"):
+            return False
+        if not self.query_one("#submission-filter", Input).value:
+            return True
+        return (
+            self._highlight_key(self.query_one("#submission-list", ListView))
+            == self._submission_key(submission)
+        )
+
+    def _update_final_button(self) -> None:
+        final = self.query_one("#submission-final", Button)
+        final.disabled = not self._can_toggle_final()
+        final.label = "Unset final" if (self.current_submission or {}).get("isFinal") else "Set final"
 
     @on(Button.Pressed, "#new-submission")
     def new_submission_clicked(self) -> None:
@@ -1981,8 +2066,8 @@ class NitroTUI(App[int]):
         self.action_toggle_final()
 
     def action_toggle_final(self) -> None:
-        if self.active_view == 3 and self.current_submission:
-            self.final_selection_flow(not bool(self.current_submission.get("isFinal")))
+        if self.active_view == 3 and self._can_toggle_final():
+            self.final_selection_flow(not bool((self.current_submission or {}).get("isFinal")))
 
     @work(group="submission-final", exclusive=True)
     async def final_selection_flow(self, final: bool) -> None:
@@ -2037,75 +2122,80 @@ class NitroTUI(App[int]):
             if current():
                 self._network_error("Could not update final submission", exc)
 
-    async def render_submissions(self) -> None:
-        query = self.query_one("#submission-filter", Input).value
-        username = str(
-            (self.session.state or {}).get("username") or ""
-        ).casefold()
-        owned = [
-            item
-            for item in self.submissions
-            if not username
-            or str(item.get("username") or item.get("author") or "").casefold()
-            == username
-        ]
-        self.submissions = owned
-        visible = [
-            item
-            for item in owned
-            if _matches(
-                " ".join(
-                    str(item.get(key) or "")
-                    for key in ("id", "username", "state", "note", "verdictMessage")
-                ),
-                query,
+    @staticmethod
+    def _submission_mode(submission: dict[str, Any]) -> str:
+        return str(submission.get("_mode") or (
+            "complete"
+            if "completeTaskScore" in submission and "partialTaskScore" not in submission
+            else "partial"
+        ))
+
+    @classmethod
+    def _submission_key(cls, submission: dict[str, Any]) -> tuple[str, str]:
+        return str(submission.get("id") or ""), cls._submission_mode(submission)
+
+    @classmethod
+    def _submission_item(cls, submission: dict[str, Any]) -> EntityItem:
+        key = cls._submission_key(submission)
+        label = submission_label(submission).replace("\n", f" · {key[1]}\n", 1)
+        return EntityItem(submission, label, key=key, completion=key[0])
+
+    async def render_submissions(self, *, preview: bool = False) -> None:
+        async with self._entity_render_lock:
+            query = self.query_one("#submission-filter", Input).value
+            preview = preview or self._entity_filter is not None
+            username = str((self.session.state or {}).get("username") or "").casefold()
+            visible = []
+            owned_count = 0
+            for item in self.submissions:
+                if username and str(item.get("username") or item.get("author") or "").casefold() != username:
+                    continue
+                owned_count += 1
+                if not query or _matches(
+                    " ".join(
+                        str(item.get(key) or "")
+                        for key in ("id", "username", "state", "note", "verdictMessage", "author", "verdict")
+                    ) + " " + self._submission_mode(item),
+                    query,
+                ):
+                    visible.append(item)
+            self.visible_submissions = visible
+            self._owned_submission_count = owned_count
+            selected = self._submission_key(self.current_submission) if self.current_submission else None
+            item = await self._render_entity_list(
+                "submission", query, (self._submission_item(row) for row in visible), selected
             )
-        ]
-        self.visible_submissions = visible
-        view = self.query_one("#submission-list", ListView)
-        await _finish_dom_update(view.clear())
-        selected_id = str((self.current_submission or {}).get("id") or "")
-        selected_mode = (self.current_submission or {}).get("_mode")
-        if visible:
-            await _finish_dom_update(view.extend(
-                EntityItem(item, submission_label(item)) for item in visible
-            ))
-            index = next(
-                (
-                    i
-                    for i, item in enumerate(visible)
-                    if str(item.get("id") or "") == selected_id
-                    and (selected_mode is None or item.get("_mode") == selected_mode)
-                ),
-                0,
-            )
-            view.index = index
-            row = visible[index]
-            if (
-                str(row.get("id") or "") == selected_id and self.current_submission
-                and (selected_mode is None or row.get("_mode") == selected_mode)
-            ):
-                self.current_submission = {**row, **self.current_submission}
-            else:
-                self.submission_generation += 1
-                self.current_submission = row
-            set_submission(self.current_submission)
-            self.query_one("#submission-detail", Static).update(
-                submission_details(self.current_submission)
-            )
-            self._resume_pending_submission_poll_current()
-        elif query or not self.current_submission:
-            self.query_one("#submission-detail", Static).update("Select a submission.")
-        self._render_view_nav()
+            if not preview and self._entity_filter is None:
+                if item is not None and (not query or item.entity_key == selected):
+                    if self.current_submission and item.entity_key == selected:
+                        self.current_submission = {**item.entity, **self.current_submission}
+                    else:
+                        self.submission_generation += 1
+                        self.current_submission = item.entity
+                    set_submission(self.current_submission)
+                    self.query_one("#submission-detail", Static).update(
+                        submission_details(self.current_submission)
+                    )
+                    self._resume_pending_submission_poll_current()
+                elif not self.current_submission:
+                    self.query_one("#submission-detail", Static).update("Select a submission.")
+            self._render_view_nav()
 
     @work(group="submission-render", exclusive=True)
     async def render_submissions_worker(self) -> None:
         await self.render_submissions()
 
+    @on(ListView.Highlighted, "#submission-list")
+    def submission_highlighted(self) -> None:
+        if self.is_running and self.query("#submission-filter"):
+            self._update_final_button()
+            self._refresh_context_bindings()
+
     @on(ListView.Selected, "#submission-list")
     def submission_selected(self, event: ListView.Selected) -> None:
         if not isinstance(event.item, EntityItem):
             return
+        self._close_entity_filter()
         self.current_submission = event.item.entity
         set_submission(event.item.entity)
         self.query_one("#submission-detail", Static).update(
@@ -2290,6 +2380,7 @@ class NitroTUI(App[int]):
     def action_view(self, number: int) -> None:
         if number < 1 or number > 4:
             return
+        self._close_entity_filter()
         self.active_view = number
         self.active_pane = "right"
         if number == 1 and self.current_task:
@@ -2298,20 +2389,103 @@ class NitroTUI(App[int]):
         self._apply_layout(self.size.width, self.size.height)
         self._focus_active()
 
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        edit = self._entity_filter
+        if action in {
+            "move_entity_filter", "complete_entity_filter", "accept_entity_filter", "cancel_entity_filter",
+        }:
+            if edit is None or self.focused is not edit.field:
+                return False
+            if action == "complete_entity_filter":
+                return edit.field.cursor_at_end and edit.field.selection.is_empty
+            return True
+        if edit is not None and action in {
+            "open", "refresh", "download", "submit", "toggle_final",
+            "play_menu", "cancel_play", "toggle_logs", "view", "search_next",
+        }:
+            return False
+        return super().check_action(action, parameters)
+
     def action_filter(self) -> None:
+        if self._entity_filter is not None:
+            return
         if self.active_pane == "right" and self.active_view == 1:
             self.overview_original_scroll = self.query_one("#view-overview", VerticalScroll).scroll_y
-            field = self.query_one("#overview-filter", Input)
-        elif self.active_pane == "right" and self.active_view == 3:
-            field = self.query_one("#submission-filter", Input)
+            self.query_one("#overview-filter", Input).add_class("-open").focus()
+            self._apply_layout(self.size.width, self.size.height)
+            return
+        if self.active_pane == "right" and self.active_view == 3:
+            name = "submission"
         elif self.active_pane == "contests":
-            field = self.query_one("#contest-filter", Input)
+            name = "contest"
         else:
             self.active_pane = "tasks"
-            field = self.query_one("#task-filter", Input)
+            name = "task"
+        field = self.query_one(f"#{name}-filter", Input)
+        view = self.query_one(f"#{name}-list", ListView)
+        highlight = self._highlight_key(view)
+        self._entity_filter = _EntityFilterEdit(field, view, field.value, highlight, highlight)
         field.add_class("-open")
-        field.focus()
         self._apply_layout(self.size.width, self.size.height)
+        self.set_focus(field)
+        self._update_entity_filter_controls()
+
+    def _update_entity_filter_controls(self) -> None:
+        editing = self._entity_filter is not None
+        self.query_one("#new-submission", Button).disabled = editing
+        self.query_one("#play-follow", Button).disabled = editing
+        operation = self.play_operations.get(contest_ref(self.current_contest), {}) if self.current_contest else {}
+        self.query_one("#play-cancel", Button).disabled = editing or operation.get("status") not in {"queued", "running"}
+        self._update_final_button()
+        self._refresh_context_bindings()
+
+    def _close_entity_filter(self, *, focus_list: bool = False) -> None:
+        edit = self._entity_filter
+        if edit is None:
+            return
+        self._entity_filter = None
+        edit.field.remove_class("-open")
+        if focus_list:
+            if edit.view.id == "submission-list":
+                self.submission_focus = "list"
+            self.set_focus(edit.view)
+        self._update_entity_filter_controls()
+
+    async def action_move_entity_filter(self, direction: int) -> None:
+        edit = self._entity_filter
+        if edit is None:
+            return
+        await self._render_entity_filter(edit.field)
+        if direction < 0:
+            edit.view.action_cursor_up()
+        else:
+            edit.view.action_cursor_down()
+        edit.highlight = self._highlight_key(edit.view) or edit.highlight
+
+    async def action_complete_entity_filter(self) -> None:
+        edit = self._entity_filter
+        if edit is None:
+            return
+        await self._render_entity_filter(edit.field)
+        item = edit.view.highlighted_child
+        if isinstance(item, EntityItem):
+            edit.field.value = item.completion
+            edit.field.cursor_position = len(item.completion)
+
+    async def action_accept_entity_filter(self) -> None:
+        edit = self._entity_filter
+        if edit is not None:
+            await self._render_entity_filter(edit.field)
+            self._close_entity_filter(focus_list=True)
+
+    async def action_cancel_entity_filter(self) -> None:
+        edit = self._entity_filter
+        if edit is not None:
+            with edit.field.prevent(Input.Changed):
+                edit.field.value = edit.original_value
+            await self._render_entity_filter(edit.field)
+            self._highlight_entity(edit.view, edit.original_highlight)
+            self._close_entity_filter(focus_list=True)
 
     def action_open(self) -> None:
         focused = self.focused
@@ -2352,20 +2526,7 @@ class NitroTUI(App[int]):
             viewport.focus()
             self.call_after_refresh(viewport.scroll_to, y=getattr(self, "overview_original_scroll", 0), animate=False)
             return
-        focused = self.focused
-        if isinstance(focused, Input):
-            focused.value = ""
-            focused.remove_class("-open")
-            if focused.id == "overview-filter":
-                if self.current_task:
-                    self._render_task_overview(self.current_task)
-                self.query_one("#view-overview", VerticalScroll).focus()
-            elif focused.id == "submission-filter":
-                self.query_one("#submission-list", ListView).focus()
-            elif focused.id == "contest-filter":
-                self.query_one("#contest-list", ListView).focus()
-            else:
-                self.query_one("#task-list", ListView).focus()
+        if isinstance(self.focused, Input):
             return
         if self.active_pane == "right":
             self.active_pane = "tasks"
@@ -2498,6 +2659,9 @@ class NitroTUI(App[int]):
         )
 
     def on_descendant_focus(self, event: events.DescendantFocus) -> None:
+        edit = self._entity_filter
+        if edit is not None and event.widget is not edit.field and event.widget is self.focused:
+            self._close_entity_filter()
         ids = {
             widget.id
             for widget in event.widget.ancestors_with_self
@@ -2536,6 +2700,8 @@ class NitroTUI(App[int]):
                 self.refresh_categories()
 
     def context_actions(self) -> list[str]:
+        if self._entity_filter is not None:
+            return ["accept_entity_filter", "complete_entity_filter", "cancel_entity_filter", "quit"]
         if self.active_pane in {"contests", "tasks"}:
             return ["filter", "open", "refresh", "help", "quit"]
         if self.active_view == 1:
@@ -2543,7 +2709,7 @@ class NitroTUI(App[int]):
         if self.active_view == 2:
             return ["download", "refresh", "help", "quit"] if self.current_task else ["help", "quit"]
         if self.active_view == 3:
-            return (["toggle_final"] if self.current_submission else []) + ["submit", "filter", "help", "quit"]
+            return (["toggle_final"] if self._can_toggle_final() else []) + ["submit", "filter", "help", "quit"]
         operation = self.play_operations.get(contest_ref(self.current_contest), {}) if self.current_contest else {}
         return (["cancel_play"] if operation.get("status") in {"queued", "running"} else ["refresh"]) + ["toggle_logs", "play_menu", "help", "quit"]
 
@@ -2642,6 +2808,8 @@ class NitroTUI(App[int]):
                 return
 
     def action_submit(self) -> None:
+        if self._entity_filter is not None:
+            return
         if not self.current_task:
             self.set_status("Select a task before submitting.", "error")
         elif not self.session.state:
@@ -2847,7 +3015,7 @@ class NitroTUI(App[int]):
         reference = contest_ref(self.current_contest) if self.current_contest else None
         operation = self.play_operations.get(reference, {})
         cancellable = operation.get("status") in {"queued", "running"}
-        self.query_one("#play-cancel", Button).disabled = not cancellable
+        self.query_one("#play-cancel", Button).disabled = self._entity_filter is not None or not cancellable
         if not operation:
             self.query_one("#play-operation", Static).update("")
             return
@@ -2865,7 +3033,7 @@ class NitroTUI(App[int]):
         self.action_cancel_play()
 
     def action_cancel_play(self) -> None:
-        if self.active_view == 4 and self.current_contest:
+        if self._entity_filter is None and self.active_view == 4 and self.current_contest:
             reference = contest_ref(self.current_contest)
             operation = self.play_operations.get(reference, {})
             if operation.get("status") in {"queued", "running"}:
@@ -2894,7 +3062,7 @@ class NitroTUI(App[int]):
         self.action_toggle_logs()
 
     def action_toggle_logs(self) -> None:
-        if self.active_view != 4 or not self.current_contest:
+        if self._entity_filter is not None or self.active_view != 4 or not self.current_contest:
             return
         if self.logs_following:
             self._pause_logs()
