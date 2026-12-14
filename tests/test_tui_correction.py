@@ -584,9 +584,17 @@ class TUIRequirements(unittest.IsolatedAsyncioTestCase):
                 await fixtures.wait_for_ui(lambda: app.focused is source)
                 await pilot.press(*"~/My Folder/An")
                 choices = app.screen.query_one("#submit-source-suggestions", OptionList)
-                await fixtures.wait_for_ui(lambda: choices.display)
-                await pilot.click(choices, offset=(3, 0))
-                self.assertEqual(source.value, "~/My Folder/another.csv")
+
+                def first_choice_rendered() -> bool:
+                    if not choices.display or choices.content_region.width <= 3:
+                        return False
+                    x, y = choices.content_region.offset + (3, 0)
+                    return app.screen.get_style_at(x, y).meta.get("option") == 0
+
+                await fixtures.wait_for_ui(first_choice_rendered)
+                offset = choices.content_region.offset - choices.region.offset + (3, 0)
+                self.assertTrue(await pilot.click(choices, offset=offset))
+                await fixtures.wait_for_ui(lambda: source.value == "~/My Folder/another.csv")
 
     async def test_explicit_blank_scan_is_bounded_and_late_results_do_not_win(self):
         self.cache_selection()
