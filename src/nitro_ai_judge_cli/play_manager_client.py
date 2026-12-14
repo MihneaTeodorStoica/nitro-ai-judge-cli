@@ -16,8 +16,18 @@ from .play_protocol import BASE_PATH, ErrorType, WireError
 from .state import resolve_state_paths
 
 
+ACTIVE_OPERATION_STATUSES = ("queued", "running")
+OPERATION_STATUSES = (*ACTIVE_OPERATION_STATUSES, "complete", "failed", "cancelled", "interrupted")
+
+
 class ManagerConnectionError(RuntimeError):
-    """The configured manager could not be reached."""
+    """The configured manager could not be reached or returned an unexpected response."""
+
+
+def _operation_path(operation_id: str) -> str:
+    if operation_id in {"", ".", ".."}:
+        raise ValueError("Invalid Play operation ID")
+    return f"{BASE_PATH}/api/v1/operations/{urllib.parse.quote(operation_id, safe='')}"
 
 
 class ManagerClient:
@@ -61,6 +71,7 @@ class ManagerClient:
         *,
         authenticated: bool = True,
         timeout: float | None = None,
+        expected_status: int | None = None,
     ) -> dict[str, Any]:
         data = None
         headers = {
@@ -82,8 +93,9 @@ class ManagerClient:
                 raw = response.read()
                 status = response.status
         except urllib.error.HTTPError as exc:
-            status = exc.code
-            raw = exc.read()
+            with exc:
+                status = exc.code
+                raw = exc.read()
         except (OSError, urllib.error.URLError) as exc:
             raise ManagerConnectionError(
                 f"Play manager is unavailable at {self.base_url}{BASE_PATH}/"
@@ -91,20 +103,29 @@ class ManagerClient:
         try:
             parsed = json.loads(raw or b"{}")
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ManagerConnectionError(
-                f"Unexpected response from Play manager (HTTP {status})"
-            ) from exc
-        if not isinstance(parsed, dict):
-            raise ManagerConnectionError("Unexpected non-object Play manager response")
+            if status < 400:
+                raise ManagerConnectionError(
+                    f"Unexpected response from Play manager (HTTP {status})"
+                ) from exc
+            parsed = {}
         if status >= 400:
-            error = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+            error = parsed if isinstance(parsed, dict) else {}
+            if isinstance(error.get("error"), dict):
+                error = error["error"]
+            logs = error.get("logs")
             raise WireError(
                 str(error.get("type") or ErrorType.OPERATION_FAILED.value),
                 str(error.get("message") or f"Play manager returned HTTP {status}"),
                 str(error.get("stage")) if error.get("stage") else None,
-                tuple(str(item) for item in error.get("logs", [])[-40:]),
+                tuple(str(item) for item in logs[-40:]) if isinstance(logs, list) else (),
                 status,
             )
+        if expected_status is not None and status != expected_status:
+            raise ManagerConnectionError(
+                f"Unexpected Play manager response: HTTP {status}, expected {expected_status}"
+            )
+        if not isinstance(parsed, dict):
+            raise ManagerConnectionError("Unexpected non-object Play manager response")
         return parsed
 
     def info(self) -> dict[str, Any]:
@@ -142,33 +163,48 @@ class ManagerClient:
         action: str,
         **options: Any,
     ) -> dict[str, Any]:
-        return self._request(
+        accepted = self._request(
             "POST",
             f"{BASE_PATH}/api/v1/competitions/{org}/{competition}/actions/{action}",
             {key: value for key, value in options.items() if value is not None},
+            expected_status=202,
         )
+        operation_id = accepted.get("operation_id")
+        if not isinstance(operation_id, str) or not operation_id.strip():
+            raise ManagerConnectionError("Play manager did not return an operation ID")
+        return accepted
 
-    def operation_history(self, *, limit: int = 50, offset: int = 0, competition: str | None = None, status: str | None = None, action: str | None = None) -> dict[str, Any]:
-        query = urllib.parse.urlencode({key: value for key, value in {
-            "limit": limit, "offset": offset, "competition": competition, "status": status, "action": action,
-        }.items() if value is not None})
-        return self._request("GET", f"{BASE_PATH}/api/v1/operations?{query}")
+    def operation_history(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        competition: str | None = None,
+        status: str | None = None,
+        action: str | None = None,
+    ) -> dict[str, Any]:
+        filters = {"limit": limit, "offset": offset, "competition": competition, "status": status, "action": action}
+        query = urllib.parse.urlencode({key: value for key, value in filters.items() if value is not None})
+        try:
+            return self._request("GET", f"{BASE_PATH}/api/v1/operations?{query}")
+        except WireError as exc:
+            if exc.status != 404:
+                raise
+            raise ManagerConnectionError(
+                "Play operation history is unavailable; run `naij play manager update`"
+            ) from exc
 
     def operations(self, *, limit: int = 50, **filters: Any) -> list[dict[str, Any]]:
-        value = self.operation_history(limit=limit, **filters)
-        return [item for item in value.get("operations", []) if isinstance(item, dict)]
+        items = self.operation_history(limit=limit, **filters).get("operations")
+        if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+            raise ManagerConnectionError("Unexpected operation history from Play manager")
+        return items
 
     def operation(self, operation_id: str) -> dict[str, Any]:
-        return self._request(
-            "GET", f"{BASE_PATH}/api/v1/operations/{urllib.parse.quote(operation_id)}"
-        )
+        return self._request("GET", _operation_path(operation_id))
 
     def cancel(self, operation_id: str) -> dict[str, Any]:
-        return self._request(
-            "POST",
-            f"{BASE_PATH}/api/v1/operations/{urllib.parse.quote(operation_id)}/cancel",
-            {},
-        )
+        return self._request("POST", f"{_operation_path(operation_id)}/cancel", {})
 
     def wait_operation(
         self,
@@ -194,7 +230,9 @@ class ManagerClient:
             status = str(operation.get("status") or "")
             if status == "complete":
                 return operation
-            if status in {"failed", "cancelled", "interrupted"}:
+            if status not in ACTIVE_OPERATION_STATUSES:
+                if status not in OPERATION_STATUSES:
+                    raise ManagerConnectionError("Unexpected Play operation status")
                 error = operation.get("error") or {}
                 raise WireError(
                     str(error.get("type") or ErrorType.OPERATION_FAILED.value),

@@ -883,6 +883,8 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         response = await self.client.get("/nitro/api/v1/competitions", headers=self.host)
         self.assertEqual(response.status, 401)
+        response = await self.client.get("/nitro/api/v1/operations", headers=self.host)
+        self.assertEqual(response.status, 401)
 
     async def test_sse_is_authenticated_coalesced_and_updates_every_tab(self) -> None:
         denied = await self.client.get(
@@ -1560,6 +1562,29 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
         operation = (await refreshed.json())["competitions"][0]["operation"]
         self.assertEqual(operation["status"], "failed")
         self.assertEqual(operation["error"]["logs"], ["network unavailable"])
+
+        for operation_id, competition, action, failed in (
+            ("other-competition", "org/other", "pull", True),
+            ("other-action", "org/contest", "stop", True),
+            ("other-status", "org/contest", "pull", False),
+        ):
+            self.store.create_operation(operation_id, competition, action, {})
+            if failed:
+                self.store.fail(operation_id, {"type": "operation_failed"})
+        history = await self.client.get(
+            "/nitro/api/v1/operations", headers=self.auth,
+            params={"competition": "org/contest", "action": "pull", "status": "failed"},
+        )
+        self.assertEqual(history.status, 200)
+        page = await history.json()
+        summary, = page["operations"]
+        self.assertEqual(summary["id"], "operation")
+        self.assertEqual(
+            summary["failure"], {"type": "operation_failed", "message": "Image pull failed"}
+        )
+        self.assertNotIn("error", summary)
+        self.assertNotIn("events", summary)
+        self.assertIsNone(page["next_offset"])
 
         self.store.create_operation("operation-2", "org/contest", "pull", {})
         self.store.finish("operation-2", {"image_state": "ready"})

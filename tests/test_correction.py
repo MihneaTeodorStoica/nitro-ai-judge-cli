@@ -22,6 +22,7 @@ from nitro_ai_judge_cli.manager.openapi import contract
 from nitro_ai_judge_cli.manager.app import create_app, operations
 from nitro_ai_judge_cli.manager.store import ManagerStore
 from nitro_ai_judge_cli.play_protocol import API_VERSION, BASE_PATH, MANAGER_IDENTITY, MANAGER_VERSION, MINIMUM_CLI_VERSION
+from tests.test_manager import FakeBackend
 
 
 class StreamingTests(unittest.TestCase):
@@ -583,7 +584,7 @@ class JSONTests(unittest.TestCase):
         self.assertIsNone(contests.task_file_category_from_href('org','contest','id','https://unrelated.test/competitions/org/contest/id/weights_v2/download'))
 
 
-class OpenAPITests(unittest.TestCase):
+class OpenAPITests(unittest.IsolatedAsyncioTestCase):
     def test_every_versioned_route_is_documented_with_security_and_responses(self):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
@@ -612,6 +613,106 @@ class OpenAPITests(unittest.TestCase):
         try: from openapi_spec_validator import validate
         except ImportError: self.skipTest('install openapi-spec-validator for schema validation')
         validate(contract())
+
+    async def test_real_handler_payloads_and_streams_match_contract(self):
+        from aiohttp.test_utils import TestClient, TestServer
+
+        try:
+            from jsonschema import Draft202012Validator
+        except ImportError:
+            self.skipTest("install jsonschema for runtime payload fixtures")
+
+        with tempfile.TemporaryDirectory() as root:
+            backend = FakeBackend()
+            backend.block = asyncio.Event()
+            store = ManagerStore(str(Path(root, "manager.db")))
+            # This completed record makes both the first and exact final page nonempty.
+            store.create_operation("older", "org/contest", "pull", {"pull": "missing"})
+            store.event("older", "pulling", "Pulling fixture")
+            store.finish("older", {"reference": "org/contest"})
+            app = create_app(store=store, api_token="test-fixture", backend=backend, public_url="http://localhost:51123")
+            async with TestClient(TestServer(app)) as client:
+                spec = contract()
+                host = {"Host": "localhost:51123"}
+                auth = {**host, "Authorization": "Bearer test-fixture"}
+
+                def validate(schema, payload):
+                    Draft202012Validator({**schema, "components": spec["components"]}).validate(payload)
+
+                async def request(method, path, *, route=None, status=200, headers=auth, **kwargs):
+                    async with client.request(method, BASE_PATH + path, headers=headers, **kwargs) as response:
+                        self.assertEqual(response.status, status, await response.text())
+                        payload = await response.json()
+                    description = spec["paths"][route or path.split("?", 1)[0]][method.lower()]["responses"]
+                    validate(description[str(status)]["content"]["application/json"]["schema"], payload)
+                    return payload
+
+                self.assertEqual((await request("GET", "/api/v1/info", headers=host))["identity"], MANAGER_IDENTITY)
+                self.assertEqual((await request("GET", "/api/v1/health", headers=host))["status"], "healthy")
+                with patch.object(store, "competitions", side_effect=RuntimeError("test storage unavailable")):
+                    unhealthy = await request("GET", "/api/v1/health", headers=host, status=503)
+                self.assertEqual(unhealthy["status"], "unhealthy")
+                self.assertEqual(await request("GET", "/api/v1/openapi.json", headers=host), spec)
+                await request("GET", "/api/v1/operations", status=401, headers=host)
+                await request("GET", "/api/v1/operations?limit=201", status=400)
+
+                detail_url = "/api/v1/competitions/org/contest"
+                detail_route = "/api/v1/competitions/{org}/{competition}"
+                competition = await request("GET", detail_url, route=detail_route)
+                self.assertEqual(competition["containers"], 2)
+                action_url = f"{detail_url}/actions/pull"
+                action_route = f"{detail_route}/actions/{{action}}"
+                async with client.get(BASE_PATH + "/", headers=host) as dashboard:
+                    session = dashboard.cookies["naij_manager_session"].value
+                browser = {
+                    **host, "Cookie": f"naij_manager_session={session}", "Origin": "http://localhost:51123",
+                }
+                await request("POST", action_url, route=action_route, headers=browser, status=403)
+                browser["X-CSRF-Token"] = app["sessions"][session]["csrf"]
+                rejected = {**browser, "Origin": "https://foreign.invalid"}
+                await request("POST", action_url, route=action_route, headers=rejected, status=403)
+                await request("POST", detail_url + "/actions/delete-workspace", route=action_route,
+                              headers=browser, status=409, json={})
+                self.assertEqual(backend.actions, [])
+                receipt = await request("POST", action_url, route=action_route, status=202, json={"pull": "never"})
+                same = await request("POST", action_url, route=action_route, status=202, json={"pull": "never"})
+                operation_id = receipt["operation_id"]
+                self.assertEqual(same["operation_id"], operation_id)
+                task = app["operation_tasks"][operation_id]
+                backend.block.set()
+                await asyncio.wait_for(task, 3)
+
+                operation = await request("GET", f"/api/v1/operations/{operation_id}", route="/api/v1/operations/{operation_id}")
+                self.assertEqual(operation["status"], "complete")
+                self.assertTrue(operation["events"])
+                query = "/api/v1/operations?limit=1&competition=org%2Fcontest&action=pull&status=complete"
+                first = await request("GET", query)
+                self.assertEqual(first["operations"][0]["id"], operation_id)
+                self.assertNotIn("options", first["operations"][0])
+                self.assertEqual(first["next_offset"], 1)
+                last = await request("GET", query + "&offset=1")
+                self.assertEqual(last["operations"][0]["id"], "older")
+                self.assertIsNone(last["next_offset"])
+
+                sse = spec["paths"]["/api/v1/events"]["get"]
+                self.assertEqual(sse["x-stream-format"], "sse")
+                async with client.get(f"{BASE_PATH}/api/v1/events", headers=auth) as response:
+                    self.assertEqual(response.content_type, "text/event-stream")
+                    raw = await asyncio.wait_for(response.content.readuntil(b"\n\n"), 2)
+                    fields = dict(line.split(": ", 1) for line in raw.decode().strip().splitlines())
+                    event = {"event": fields["event"], "data": json.loads(fields["data"]), "retry": int(fields["retry"])}
+                    validate(sse["x-stream-item-schema"], event)
+                    self.assertEqual(event["event"], "sync")
+
+                ndjson = spec["paths"][f"{detail_route}/logs/follow"]["get"]
+                self.assertEqual(ndjson["x-stream-format"], "ndjson")
+                async with client.get(BASE_PATH + detail_url + "/logs/follow", headers=auth) as response:
+                    self.assertEqual(response.content_type, "application/x-ndjson")
+                    for text in ("[redacted]", "safe line"):
+                        raw = await asyncio.wait_for(response.content.readline(), 2)
+                        line = json.loads(raw)
+                        validate(ndjson["x-stream-item-schema"], line)
+                        self.assertIn(text, line["line"])
 
 
 class HistoryTests(unittest.IsolatedAsyncioTestCase):

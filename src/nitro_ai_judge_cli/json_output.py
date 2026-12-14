@@ -10,18 +10,17 @@ from typing import Any
 from . import contests, submissions, state
 from .config import DEFAULT_PAGE_SIZE, DEFAULT_SUBMISSION_PAGE_SIZE, MAX_PAGINATION_PAGES
 from .diagnostics import collect_diagnostics
-from .play_manager_client import ManagerClient
+from .play import parse_competition_ref
+from .play_manager_client import ACTIVE_OPERATION_STATUSES, OPERATION_STATUSES, ManagerClient
 from .play_manager_lifecycle import verify_manager_info
 from .play_protocol import (
-    ACTION_NAMES, API_VERSION, BASE_PATH, ImageState, ServiceHealth, WireError,
+    ACTION_NAMES, API_VERSION, BASE_PATH, ImageState, OperationStage, ServiceHealth,
     WorkspaceState, competition_key,
 )
 
 
 _PLAY_READS = {("play", "status"), ("play", "ps"), ("play", "ls"),
                ("play", "operations"), ("play", "manager", "status")}
-_ACTIVE = {"queued", "running"}
-_OPERATION_STATES = _ACTIVE | {"complete", "failed", "cancelled", "interrupted"}
 
 
 def add_options(parser: argparse.ArgumentParser) -> None:
@@ -100,14 +99,15 @@ def _play_operation(value: Any, *, history: bool = False) -> dict:
     item = _object(value, "Play operation")
     if not (_text(item.get("id")) and isinstance(item.get("action"), str)
             and item["action"] in ACTION_NAMES and isinstance(item.get("status"), str)
-            and item["status"] in _OPERATION_STATES and _text(item.get("stage"))
+            and item["status"] in OPERATION_STATUSES
             and isinstance(item.get("message"), str)
             and _nonnegative(item.get("created_at")) and _nonnegative(item.get("updated_at"))):
         raise ValueError("Unexpected Play operation fields")
     _play_reference(item.get("competition"))
     result = {key: item[key] for key in (
-        "id", "competition", "action", "status", "stage", "created_at", "updated_at",
+        "id", "competition", "action", "status", "created_at", "updated_at",
     )}
+    result["stage"] = _play_state(OperationStage, item.get("stage"), "operation stage")
     if history:
         # The history endpoint redacts messages. The embedded snapshot does not.
         result["message"] = item["message"]
@@ -181,27 +181,32 @@ def _play_snapshot(value: Any, *, inventory: bool = False) -> dict:
             raise ValueError("Unexpected Play competition timestamp")
         result["updated_at"] = item["updated_at"]
     if (operation := item.get("operation")) is not None:
-        operation = _play_operation(operation)
-        if operation["competition"] != reference:
-            raise ValueError("Play operation does not match the competition")
-        if not inventory or operation["status"] in _ACTIVE:
-            result["operation"] = operation
+        operation = _object(operation, "Play operation")
+        if not inventory or operation.get("status") in ACTIVE_OPERATION_STATUSES:
+            projected = _play_operation(operation)
+            if projected["competition"] != reference:
+                raise ValueError("Play operation does not match the competition")
+            result["operation"] = projected
     return result
 
 
 def _collect_play(args: argparse.Namespace) -> tuple[str, Any]:
-    from . import cli
-
     action = args.play_action
     kind = f"play.{action}"
+    if action in {"status", "ps"}:
+        target = args.competition or state.selected_contest(state.load_context())
+        if not target:
+            raise ValueError("no contest selected; run `naij use ORG/COMP`")
+        org, comp = parse_competition_ref(target)
+
     client = ManagerClient.from_state()
     info = _object(client.info(), "Play manager info")
     verify_manager_info(info)
-    if (type(info.get("api_version")) is not int or info["api_version"] != API_VERSION
-            or info.get("base_path") != BASE_PATH or not _text(info.get("manager_version"))
-            or not _text(info.get("minimum_cli_version"))):
-        raise ValueError("Unexpected Play manager info fields")
     if action == "manager":
+        if (type(info.get("api_version")) is not int or info["api_version"] != API_VERSION
+                or info.get("base_path") != BASE_PATH or not _text(info.get("manager_version"))
+                or not _text(info.get("minimum_cli_version"))):
+            raise ValueError("Unexpected Play manager info fields")
         health = _object(client.health(), "Play manager health")
         if health.get("status") not in ("healthy", "unhealthy"):
             raise ValueError("Unexpected Play manager health status")
@@ -212,14 +217,9 @@ def _collect_play(args: argparse.Namespace) -> tuple[str, Any]:
     if action == "ls":
         return kind, [_play_snapshot(item, inventory=True) for item in _rows(client.competitions(), "Play competitions")]
     if action == "operations":
-        try:
-            history = client.operation_history(
-                limit=args.limit, offset=args.offset, competition=args.reference, status=args.status, action=args.action,
-            )
-        except WireError as exc:
-            if exc.status == 404:
-                raise RuntimeError("Play operation history is unavailable; run `naij play manager update`") from exc
-            raise
+        history = client.operation_history(
+            limit=args.limit, offset=args.offset, competition=args.reference, status=args.status, action=args.action,
+        )
         history = _object(history, "Play operation history")
         rows = _rows(history.get("operations"), "Play operation history")
         if len(rows) > args.limit:
@@ -232,7 +232,6 @@ def _collect_play(args: argparse.Namespace) -> tuple[str, Any]:
             if offset > 100000:
                 offset = None
         return kind, {"operations": [_play_operation(row, history=True) for row in rows], "next_offset": offset}
-    org, comp, _ = cli._resolve_contest(args.competition, state.load_context())
     data = _play_snapshot(client.competition(org, comp))
     if data["reference"] != f"{org}/{comp}":
         raise ValueError("Play manager returned a different competition")

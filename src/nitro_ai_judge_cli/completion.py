@@ -6,6 +6,8 @@ import os
 from typing import Any, Callable, Iterable, Iterator
 
 from .config import DEFAULT_PAGE_SIZE, DEFAULT_SUBMISSION_PAGE_SIZE, MAX_PAGINATION_PAGES, TASK_FILE_CATEGORIES
+from .play_manager_client import OPERATION_STATUSES
+from .play_protocol import ACTION_NAMES
 from .state import load_context, selected_contest, selected_submission, selected_task
 
 
@@ -20,8 +22,9 @@ SHELL_COMMANDS = (
 )
 GLOBAL_OPTIONS = ("--api-url", "--submission-proxy", "--state-dir", "-V", "--version", "--help")
 PLAY_ACTIONS = (
-    "play", "pull", "start", "stop", "restart", "recreate",
-    "delete-container", "delete-image", "delete-workspace", "logs", "status", "ps", "cancel", "open", "manager", "ls", "operations", "operation",
+    "play", "up", "pull", "start", "stop", "restart", "recreate", "down",
+    "delete-container", "delete-image", "delete-workspace", "logs", "status",
+    "ps", "cancel", "open", "manager", "ls", "operations", "operation",
 )
 MANAGER_ACTIONS = (
     "install", "update", "status", "open", "start", "stop", "restart",
@@ -60,27 +63,36 @@ OPTION_GROUPS = {
     "cache": (("--help",),),
     "completion": (("--help",),),
 }
+_PLAY_SCOPED_OPTIONS = (("--yes",), ("--help",))
+_PLAY_DETACH_OPTIONS = (("--detach",), *_PLAY_SCOPED_OPTIONS)
+_PLAY_RUNTIME_OPTIONS = (
+    ("--gpu", "--no-gpu"), ("--pull",), ("--wait-timeout",),
+    ("--open", "--detach"), *_PLAY_SCOPED_OPTIONS,
+)
 PLAY_OPTION_GROUPS = {
-    "play": (
-        ("--gpu", "--no-gpu"), ("--pull",), ("--wait-timeout",),
-        ("--open",), ("--yes",), ("--help",),
+    "play": _PLAY_RUNTIME_OPTIONS,
+    "up": _PLAY_RUNTIME_OPTIONS,
+    "recreate": _PLAY_RUNTIME_OPTIONS,
+    "pull": (("--pull",), *_PLAY_DETACH_OPTIONS),
+    "down": (("--volumes",), ("--force",), *_PLAY_DETACH_OPTIONS),
+    "delete-workspace": (("--force",), *_PLAY_DETACH_OPTIONS),
+    "logs": (("-f", "--follow"), ("--tail",), *_PLAY_SCOPED_OPTIONS),
+    "start": _PLAY_DETACH_OPTIONS,
+    "stop": _PLAY_DETACH_OPTIONS,
+    "restart": _PLAY_DETACH_OPTIONS,
+    "delete-container": _PLAY_DETACH_OPTIONS,
+    "delete-image": _PLAY_DETACH_OPTIONS,
+    "status": (("--json",), *_PLAY_SCOPED_OPTIONS),
+    "ps": (("--json",), *_PLAY_SCOPED_OPTIONS),
+    "cancel": _PLAY_SCOPED_OPTIONS,
+    "open": _PLAY_SCOPED_OPTIONS,
+    "ls": (("--json",), ("--help",)),
+    "operations": (
+        ("--limit",), ("--offset",), ("--competition",), ("--status",),
+        ("--action",), ("--json",), ("--help",),
     ),
-    "recreate": (
-        ("--gpu", "--no-gpu"), ("--pull",), ("--wait-timeout",),
-        ("--open",), ("--yes",), ("--help",),
-    ),
-    "pull": (("--pull",), ("--yes",), ("--help",)),
-    "delete-workspace": (("--force",), ("--yes",), ("--help",)),
-    "logs": (("-f", "--follow"), ("--tail",), ("--yes",), ("--help",)),
-    "start": (("--yes",), ("--help",)),
-    "stop": (("--yes",), ("--help",)),
-    "restart": (("--yes",), ("--help",)),
-    "delete-container": (("--yes",), ("--help",)),
-    "delete-image": (("--yes",), ("--help",)),
-    "status": (("--yes",), ("--help",)),
-    "ps": (("--yes",), ("--help",)),
-    "cancel": (("--yes",), ("--help",)),
-    "open": (("--yes",), ("--help",)),
+    "operation": (("--wait", "--cancel"), ("--help",)),
+    "manager-status": (("--json",), ("--help",)),
     "manager-install": (
         ("--bind",), ("--port",), ("--image",), ("--tls-cert",),
         ("--tls-key",), ("--public-url",), ("--yes",), ("--help",),
@@ -98,6 +110,7 @@ VALUE_OPTIONS = {
     "play": {
         "--port", "--bind", "--pull", "--wait-timeout", "--tail", "--image",
         "--tls-cert", "--tls-key", "--public-url",
+        "--limit", "--offset", "--competition", "--status", "--action",
     },
     "submit": {
         "-o", "--output", "-s", "--source", "-n", "--note",
@@ -113,13 +126,6 @@ REPEATABLE_OPTION_GROUPS = {"download-data": {"-c"}}
 for _command in ("contests", "tasks", "task", "submissions", "submission", "use", "ls", "show"):
     OPTION_GROUPS[_command] = (*OPTION_GROUPS[_command], ("--json",))
 OPTION_GROUPS["doctor"] = (("--json",), ("--help",))
-for _action in ("play", "pull", "start", "stop", "restart", "recreate", "delete-container", "delete-image", "delete-workspace"):
-    PLAY_OPTION_GROUPS[_action] = (*PLAY_OPTION_GROUPS[_action], ("--detach",))
-for _action in ("status", "ps", "ls", "operations", "manager-status"):
-    PLAY_OPTION_GROUPS[_action] = (*PLAY_OPTION_GROUPS.get(_action, (("--help",),)), ("--json",))
-PLAY_OPTION_GROUPS["operations"] += (("--limit",), ("--offset",), ("--competition",), ("--status",), ("--action",))
-PLAY_OPTION_GROUPS["operation"] = (("--wait",), ("--cancel",), ("--help",))
-VALUE_OPTIONS["play"].update({"--limit", "--offset", "--competition", "--status", "--action"})
 
 
 def _matches(candidates: Iterable[str], prefix: str) -> list[str]:
@@ -312,8 +318,8 @@ def _selected_option_values(words: list[str], aliases: set[str]) -> set[str]:
 
 
 def _value_candidates(
-    command: str, words: list[str], prefix: str, action: str | None = None,
-    category_values: Iterable[str] = TASK_FILE_CATEGORIES,
+    command: str, words: list[str], prefix: str, action: str | None,
+    category_values: Iterable[str], context: dict[str, Any],
 ) -> list[str] | None:
     if not words:
         return None
@@ -342,6 +348,12 @@ def _value_candidates(
         return _matches(modes, prefix)
     if previous == "--pull":
         return _matches(("always", "missing", "never"), prefix)
+    if previous == "--action":
+        return _matches(ACTION_NAMES, prefix)
+    if previous == "--status":
+        return _matches(OPERATION_STATUSES, prefix)
+    if previous == "--competition":
+        return _matches(_cached_contests(context), prefix)
     if previous in {"--output", "-o", "--source", "-s", "--out-dir", "-d"}:
         return _filesystem(prefix)
     if previous in VALUE_OPTIONS.get(command, set()):
@@ -524,31 +536,12 @@ def _complete_entities(
 
 
 def _play_action(words: list[str]) -> tuple[str, list[str]]:
-    positionals = _positionals("play", words)
-    if positionals:
-        action = next(
-            (item for item in PLAY_ACTIONS if item.casefold() == positionals[0].casefold()),
-            None,
-        )
-        if action:
-            return action, positionals[1:]
-    return "play", positionals
-
-
-def _play_completion_action(words: list[str]) -> str:
-    action, remaining = _play_action(words)
-    if action == "manager" and remaining:
-        manager_action = next(
-            (
-                item
-                for item in MANAGER_ACTIONS
-                if item.casefold() == remaining[0].casefold()
-            ),
-            None,
-        )
-        if manager_action:
-            return f"manager-{manager_action}"
-    return action
+    action = "play"
+    if words and words[0] in PLAY_ACTIONS:
+        action, words = words[0], words[1:]
+    if action == "manager" and words and words[0] in MANAGER_ACTIONS:
+        action, words = f"manager-{words[0]}", words[1:]
+    return action, _positionals("play", words)
 
 
 def candidates(
@@ -605,7 +598,7 @@ def candidates(
     ):
         return []
 
-    action = _play_completion_action(arguments) if command == "play" else None
+    action, contest_words = _play_action(arguments) if command == "play" else (None, [])
     category_values = list(TASK_FILE_CATEGORIES)
     if command == "download-data" and arguments and arguments[-1] in {"--category", "-c"}:
         try:
@@ -628,9 +621,15 @@ def candidates(
                 category_values = cached
         except (ValueError, KeyError, TypeError):
             pass
-    value_candidates = _value_candidates(command, arguments, prefix, action, category_values)
+    value_words, value_prefix, assignment = arguments, prefix, ""
+    if command == "play" and prefix.startswith("--") and "=" in prefix:
+        option, sep, value_prefix = prefix.partition("=")
+        value_words, assignment = [option], option + sep
+    value_candidates = _value_candidates(
+        command, value_words, value_prefix, action, category_values, context
+    )
     if value_candidates is not None:
-        return value_candidates
+        return [assignment + value for value in value_candidates] if assignment else value_candidates
     if prefix.startswith("-"):
         return _remaining_options(command, arguments, prefix, action)
 
@@ -648,8 +647,7 @@ def candidates(
         return _remaining_options(command, arguments, prefix)
 
     if command == "play":
-        positionals = _positionals(command, arguments)
-        if not positionals:
+        if not arguments:
             if not prefix:
                 return list(PLAY_ACTIONS)
             contests = _complete_entities(
@@ -657,29 +655,16 @@ def candidates(
                 supplied_context=supplied_context,
             )
             return _matches((*PLAY_ACTIONS, *contests), prefix)
-        base_action, contest_words = _play_action(arguments)
-        if base_action == "manager":
-            if not contest_words:
-                return _matches(MANAGER_ACTIONS, prefix)
-            manager_action = next(
-                (
-                    item
-                    for item in MANAGER_ACTIONS
-                    if item.casefold() == contest_words[0].casefold()
-                ),
-                None,
-            )
-            if manager_action:
-                return _remaining_options(
-                    command,
-                    arguments,
-                    prefix,
-                    f"manager-{manager_action}",
-                )
+        if action == "manager":
             return _matches(MANAGER_ACTIONS, prefix)
-        action = base_action
-        if action in {"ls", "operations", "operation"}:
+        if action.startswith("manager-") or action in {"ls", "operations", "operation"}:
             return _remaining_options(command, arguments, prefix, action)
+        if len(contest_words) == 1 and "/" not in contest_words[0]:
+            contests = _complete_entities(
+                context, [("contests", None)], f"{contest_words[0]}/{prefix}",
+                supplied_context=supplied_context,
+            )
+            return [ref.split("/", 1)[1] for ref in contests]
         if contest_words:
             return _remaining_options(command, arguments, prefix, action)
         if prefix:

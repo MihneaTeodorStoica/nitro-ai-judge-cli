@@ -3,7 +3,7 @@
   "info": {
     "title": "NAIJ Play Manager API",
     "version": "3.2.0",
-    "description": "API v1. CLI uses bearer auth. Browser mutations require session, same Origin and CSRF. Every route requires an allowed Host. Proxy/browser assets are outside this API."
+    "description": "API v1. Every route requires an allowed Host. The CLI uses bearer authentication. Browser mutations require a session, a same-origin Origin header, and CSRF. Dashboard pages and competition proxy traffic are outside this contract."
   },
   "servers": [
     {
@@ -28,18 +28,8 @@
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
           "400": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -48,48 +38,8 @@
               }
             }
           },
-          "401": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -104,7 +54,7 @@
     "/api/v1/health": {
       "get": {
         "operationId": "get_api_v1_health",
-        "summary": "Runtime health (503 when unhealthy)",
+        "summary": "Check manager state-store health",
         "parameters": [],
         "security": [],
         "responses": {
@@ -114,22 +64,15 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Health"
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                },
+                "example": {
+                  "status": "healthy"
                 }
               }
             }
           },
           "400": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -138,48 +81,8 @@
               }
             }
           },
-          "401": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -189,16 +92,20 @@
             }
           },
           "503": {
-            "description": "Unhealthy runtime",
+            "description": "Manager state store is unavailable",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Health"
+                },
+                "example": {
+                  "status": "unhealthy"
                 }
               }
             }
           }
-        }
+        },
+        "description": "Healthy means that the manager can read its state store, not that any competition service is running."
       }
     },
     "/api/v1/openapi.json": {
@@ -213,24 +120,13 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": true
-                }
-              }
-            }
-          },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "type": "object"
                 }
               }
             }
           },
           "400": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -239,48 +135,8 @@
               }
             }
           },
-          "401": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -295,17 +151,19 @@
     "/api/v1/competitions": {
       "get": {
         "operationId": "get_api_v1_competitions",
-        "summary": "List environments (optionally merge Nitro competition catalogue)",
+        "summary": "List managed environments",
         "parameters": [
           {
             "name": "cached",
             "in": "query",
             "required": false,
             "schema": {
+              "type": "string",
               "enum": [
                 "true",
                 "false"
-              ]
+              ],
+              "description": "Use saved snapshots instead of runtime discovery."
             }
           },
           {
@@ -313,10 +171,12 @@
             "in": "query",
             "required": false,
             "schema": {
+              "type": "string",
               "enum": [
                 "true",
                 "false"
-              ]
+              ],
+              "description": "Also merge the Nitro competition catalogue."
             }
           }
         ],
@@ -349,14 +209,13 @@
                   "required": [
                     "competitions",
                     "login_sync_required"
-                  ],
-                  "additionalProperties": true
+                  ]
                 }
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -365,8 +224,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -376,47 +235,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Authentication required",
             "content": {
               "application/json": {
                 "schema": {
@@ -438,7 +257,8 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
             }
           },
           {
@@ -446,7 +266,8 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
             }
           }
         ],
@@ -469,8 +290,8 @@
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -479,8 +300,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -490,47 +311,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Authentication required",
             "content": {
               "application/json": {
                 "schema": {
@@ -552,7 +333,8 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
             }
           },
           {
@@ -560,7 +342,8 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
             }
           }
         ],
@@ -578,14 +361,13 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "additionalProperties": true
+                  "$ref": "#/components/schemas/Images"
                 }
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -594,8 +376,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -605,47 +387,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Authentication required",
             "content": {
               "application/json": {
                 "schema": {
@@ -660,14 +402,15 @@
     "/api/v1/competitions/{org}/{competition}/open": {
       "get": {
         "operationId": "get_api_v1_competitions_org_competition_open",
-        "summary": "Stable browser routes; 409 when not running",
+        "summary": "Get stable browser routes for a running environment",
         "parameters": [
           {
             "name": "org",
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
             }
           },
           {
@@ -675,7 +418,8 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
             }
           }
         ],
@@ -705,14 +449,13 @@
                   "required": [
                     "jupyter_url",
                     "proxy_url"
-                  ],
-                  "additionalProperties": true
+                  ]
                 }
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -721,8 +464,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -732,27 +475,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Authentication required",
             "content": {
               "application/json": {
                 "schema": {
@@ -762,17 +485,7 @@
             }
           },
           "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Environment is not running",
             "content": {
               "application/json": {
                 "schema": {
@@ -787,14 +500,15 @@
     "/api/v1/competitions/{org}/{competition}/actions/{action}": {
       "post": {
         "operationId": "post_api_v1_competitions_org_competition_actions_action",
-        "summary": "Queue an idempotent operation; 409 on conflict or unconfirmed workspace deletion",
+        "summary": "Queue or reuse an active operation",
         "parameters": [
           {
             "name": "org",
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
             }
           },
           {
@@ -802,7 +516,8 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
             }
           },
           {
@@ -810,6 +525,7 @@
             "in": "path",
             "required": true,
             "schema": {
+              "type": "string",
               "enum": [
                 "delete-container",
                 "delete-image",
@@ -827,7 +543,7 @@
             "name": "Origin",
             "in": "header",
             "required": false,
-            "description": "Required for browser sessions; must equal the configured manager origin",
+            "description": "Required for browser sessions and must match the configured manager origin.",
             "schema": {
               "type": "string"
             }
@@ -844,7 +560,7 @@
         ],
         "responses": {
           "202": {
-            "description": "Success",
+            "description": "Operation accepted or reused",
             "content": {
               "application/json": {
                 "schema": {
@@ -853,8 +569,8 @@
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -863,8 +579,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -874,7 +590,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Authentication required",
             "content": {
               "application/json": {
                 "schema": {
@@ -884,7 +600,7 @@
             }
           },
           "403": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Browser security check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -894,7 +610,7 @@
             }
           },
           "404": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Unknown action",
             "content": {
               "application/json": {
                 "schema": {
@@ -904,7 +620,7 @@
             }
           },
           "409": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Conflicting active operation or unconfirmed workspace deletion",
             "content": {
               "application/json": {
                 "schema": {
@@ -913,8 +629,8 @@
               }
             }
           },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+          "413": {
+            "description": "JSON request exceeds 64 KiB",
             "content": {
               "application/json": {
                 "schema": {
@@ -924,6 +640,7 @@
             }
           }
         },
+        "description": "An identical action and options reuse the active operation ID. Deleting a workspace requires confirm_ref equal to the exact competition reference or force=true.",
         "requestBody": {
           "required": false,
           "content": {
@@ -939,14 +656,15 @@
     "/api/v1/competitions/{org}/{competition}/logs": {
       "get": {
         "operationId": "get_api_v1_competitions_org_competition_logs",
-        "summary": "Redacted recent logs",
+        "summary": "Read redacted recent logs",
         "parameters": [
           {
             "name": "org",
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
             }
           },
           {
@@ -954,7 +672,8 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
             }
           },
           {
@@ -965,7 +684,8 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 2000,
-              "default": 80
+              "default": 80,
+              "description": "Requested number of lines, clamped to 1\u20132000."
             }
           }
         ],
@@ -989,20 +709,22 @@
                       "type": "string"
                     },
                     "tail": {
-                      "type": "integer"
+                      "type": "integer",
+                      "minimum": 1,
+                      "maximum": 2000,
+                      "default": 80
                     }
                   },
                   "required": [
                     "logs",
                     "tail"
-                  ],
-                  "additionalProperties": true
+                  ]
                 }
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -1011,8 +733,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -1022,47 +744,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Authentication required",
             "content": {
               "application/json": {
                 "schema": {
@@ -1077,14 +759,15 @@
     "/api/v1/competitions/{org}/{competition}/logs/follow": {
       "get": {
         "operationId": "get_api_v1_competitions_org_competition_logs_follow",
-        "summary": "Redacted NDJSON stream: each line is {\"line\": string}",
+        "summary": "Follow redacted logs",
         "parameters": [
           {
             "name": "org",
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
             }
           },
           {
@@ -1092,7 +775,8 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
             }
           }
         ],
@@ -1111,12 +795,13 @@
               "application/x-ndjson": {
                 "schema": {
                   "type": "string"
-                }
+                },
+                "example": "{\"line\":\"Service starting\"}\n{\"line\":\"Service ready\"}\n"
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -1125,8 +810,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -1136,47 +821,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Authentication required",
             "content": {
               "application/json": {
                 "schema": {
@@ -1185,13 +830,18 @@
               }
             }
           }
+        },
+        "description": "The stream starts with up to 200 recent lines and then follows new output. Each LF-terminated record is one JSON object.",
+        "x-stream-format": "ndjson",
+        "x-stream-item-schema": {
+          "$ref": "#/components/schemas/LogLine"
         }
       }
     },
     "/api/v1/events": {
       "get": {
         "operationId": "get_api_v1_events",
-        "summary": "SSE sync/refresh events with heartbeat comments",
+        "summary": "Watch dashboard invalidations",
         "parameters": [],
         "security": [
           {
@@ -1208,12 +858,13 @@
               "text/event-stream": {
                 "schema": {
                   "type": "string"
-                }
+                },
+                "example": "retry: 2000\nevent: sync\ndata: {}\n\nevent: refresh\ndata: {}\n\n: keepalive\n\n"
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -1222,8 +873,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -1233,47 +884,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Authentication required",
             "content": {
               "application/json": {
                 "schema": {
@@ -1282,13 +893,18 @@
               }
             }
           }
+        },
+        "description": "A sync event is sent on connection, then refresh events after state changes. The data field contains an empty JSON object. Keepalive comments are not events.",
+        "x-stream-format": "sse",
+        "x-stream-item-schema": {
+          "$ref": "#/components/schemas/SSEEvent"
         }
       }
     },
     "/api/v1/operations": {
       "get": {
         "operationId": "get_api_v1_operations",
-        "summary": "Redacted recent operation summaries",
+        "summary": "List redacted operation summaries",
         "parameters": [
           {
             "name": "limit",
@@ -1307,7 +923,9 @@
             "required": false,
             "schema": {
               "type": "integer",
-              "minimum": 0
+              "minimum": 0,
+              "maximum": 100000,
+              "default": 0
             }
           },
           {
@@ -1315,7 +933,9 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+              "description": "Canonical org/competition reference; reserved slugs are not accepted."
             }
           },
           {
@@ -1323,7 +943,15 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "string"
+              "type": "string",
+              "enum": [
+                "queued",
+                "running",
+                "complete",
+                "failed",
+                "cancelled",
+                "interrupted"
+              ]
             }
           },
           {
@@ -1331,6 +959,7 @@
             "in": "query",
             "required": false,
             "schema": {
+              "type": "string",
               "enum": [
                 "delete-container",
                 "delete-image",
@@ -1359,31 +988,13 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "operations": {
-                      "type": "array",
-                      "items": {
-                        "$ref": "#/components/schemas/Operation"
-                      }
-                    },
-                    "next_offset": {
-                      "type": [
-                        "integer",
-                        "null"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "operations"
-                  ],
-                  "additionalProperties": true
+                  "$ref": "#/components/schemas/OperationsPage"
                 }
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -1392,8 +1003,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -1403,47 +1014,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Authentication required",
             "content": {
               "application/json": {
                 "schema": {
@@ -1452,13 +1023,14 @@
               }
             }
           }
-        }
+        },
+        "description": "Newest creation time first, with descending operation ID as the tie-breaker."
       }
     },
     "/api/v1/operations/{operation_id}": {
       "get": {
         "operationId": "get_api_v1_operations_operation_id",
-        "summary": "Operation state and sequenced events",
+        "summary": "Get operation detail and sequenced events",
         "parameters": [
           {
             "name": "operation_id",
@@ -1488,8 +1060,8 @@
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -1498,8 +1070,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -1509,17 +1081,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Authentication required",
             "content": {
               "application/json": {
                 "schema": {
@@ -1529,27 +1091,7 @@
             }
           },
           "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Operation not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -1564,7 +1106,7 @@
     "/api/v1/operations/{operation_id}/cancel": {
       "post": {
         "operationId": "post_api_v1_operations_operation_id_cancel",
-        "summary": "Cancel exact operation; terminal operations are returned unchanged",
+        "summary": "Cancel an exact operation",
         "parameters": [
           {
             "name": "operation_id",
@@ -1578,7 +1120,7 @@
             "name": "Origin",
             "in": "header",
             "required": false,
-            "description": "Required for browser sessions; must equal the configured manager origin",
+            "description": "Required for browser sessions and must match the configured manager origin.",
             "schema": {
               "type": "string"
             }
@@ -1604,8 +1146,8 @@
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -1614,8 +1156,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -1625,7 +1167,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Authentication required",
             "content": {
               "application/json": {
                 "schema": {
@@ -1635,7 +1177,7 @@
             }
           },
           "403": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Browser security check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -1645,27 +1187,7 @@
             }
           },
           "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Operation not found",
             "content": {
               "application/json": {
                 "schema": {
@@ -1674,7 +1196,8 @@
               }
             }
           }
-        }
+        },
+        "description": "A terminal operation is returned unchanged."
       }
     },
     "/api/v1/credentials": {
@@ -1686,7 +1209,7 @@
             "name": "Origin",
             "in": "header",
             "required": false,
-            "description": "Required for browser sessions; must equal the configured manager origin",
+            "description": "Required for browser sessions and must match the configured manager origin.",
             "schema": {
               "type": "string"
             }
@@ -1715,14 +1238,13 @@
                   },
                   "required": [
                     "synchronized"
-                  ],
-                  "additionalProperties": true
+                  ]
                 }
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -1731,8 +1253,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -1742,7 +1264,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Authentication required",
             "content": {
               "application/json": {
                 "schema": {
@@ -1752,7 +1274,7 @@
             }
           },
           "403": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Browser security check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -1761,28 +1283,8 @@
               }
             }
           },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+          "413": {
+            "description": "JSON request exceeds 64 KiB",
             "content": {
               "application/json": {
                 "schema": {
@@ -1811,7 +1313,7 @@
             "name": "Origin",
             "in": "header",
             "required": false,
-            "description": "Required for browser sessions; must equal the configured manager origin",
+            "description": "Required for browser sessions and must match the configured manager origin.",
             "schema": {
               "type": "string"
             }
@@ -1840,14 +1342,13 @@
                   },
                   "required": [
                     "synchronized"
-                  ],
-                  "additionalProperties": true
+                  ]
                 }
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -1856,8 +1357,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -1867,7 +1368,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Authentication required",
             "content": {
               "application/json": {
                 "schema": {
@@ -1877,37 +1378,7 @@
             }
           },
           "403": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Browser security check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -1922,13 +1393,13 @@
     "/api/v1/login": {
       "post": {
         "operationId": "post_api_v1_login",
-        "summary": "Connect Nitro account",
+        "summary": "Connect a Nitro account",
         "parameters": [
           {
             "name": "Origin",
             "in": "header",
             "required": false,
-            "description": "Required for browser sessions; must equal the configured manager origin",
+            "description": "Required for browser sessions and must match the configured manager origin.",
             "schema": {
               "type": "string"
             }
@@ -1961,14 +1432,13 @@
                   "required": [
                     "authenticated",
                     "username"
-                  ],
-                  "additionalProperties": true
+                  ]
                 }
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -1977,8 +1447,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -1988,7 +1458,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Manager authentication required or Nitro login refused",
             "content": {
               "application/json": {
                 "schema": {
@@ -1998,7 +1468,7 @@
             }
           },
           "403": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Browser security check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -2007,8 +1477,8 @@
               }
             }
           },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
+          "502": {
+            "description": "Nitro login unavailable or returned unusable credentials",
             "content": {
               "application/json": {
                 "schema": {
@@ -2017,18 +1487,8 @@
               }
             }
           },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+          "413": {
+            "description": "JSON request exceeds 64 KiB",
             "content": {
               "application/json": {
                 "schema": {
@@ -2053,22 +1513,19 @@
     "/api/v1/logout": {
       "post": {
         "operationId": "post_api_v1_logout",
-        "summary": "Expire the current browser session only",
+        "summary": "Expire the requesting LAN browser session only",
         "parameters": [
           {
             "name": "Origin",
             "in": "header",
-            "required": false,
-            "description": "Required for browser sessions; must equal the configured manager origin",
+            "required": true,
+            "description": "Required for browser sessions and must match the configured manager origin.",
             "schema": {
               "type": "string"
             }
           }
         ],
         "security": [
-          {
-            "cliBearer": []
-          },
           {
             "browserSession": [],
             "csrfHeader": []
@@ -2086,14 +1543,15 @@
                       "type": "boolean"
                     }
                   },
-                  "required": [],
-                  "additionalProperties": true
+                  "required": [
+                    "logged_out"
+                  ]
                 }
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -2102,8 +1560,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -2113,7 +1571,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Authentication required",
             "content": {
               "application/json": {
                 "schema": {
@@ -2123,37 +1581,7 @@
             }
           },
           "403": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Not a LAN browser session or browser security check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -2168,13 +1596,13 @@
     "/api/v1/legacy-adoptions": {
       "post": {
         "operationId": "post_api_v1_legacy_adoptions",
-        "summary": "Accept verified sanitized migration manifests",
+        "summary": "Register sanitized legacy migration manifests",
         "parameters": [
           {
             "name": "Origin",
             "in": "header",
             "required": false,
-            "description": "Required for browser sessions; must equal the configured manager origin",
+            "description": "Required for browser sessions and must match the configured manager origin.",
             "schema": {
               "type": "string"
             }
@@ -2199,19 +1627,19 @@
                   "properties": {
                     "adopted": {
                       "type": "integer",
-                      "minimum": 0
+                      "minimum": 0,
+                      "maximum": 500
                     }
                   },
                   "required": [
                     "adopted"
-                  ],
-                  "additionalProperties": true
+                  ]
                 }
               }
             }
           },
-          "default": {
-            "description": "Structured error; Host validation applies to all routes",
+          "400": {
+            "description": "Invalid Host or request",
             "content": {
               "application/json": {
                 "schema": {
@@ -2220,8 +1648,8 @@
               }
             }
           },
-          "400": {
-            "description": "Structured error; Host validation applies to all routes",
+          "default": {
+            "description": "Manager error",
             "content": {
               "application/json": {
                 "schema": {
@@ -2231,7 +1659,7 @@
             }
           },
           "401": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Authentication required",
             "content": {
               "application/json": {
                 "schema": {
@@ -2241,7 +1669,7 @@
             }
           },
           "403": {
-            "description": "Structured error; Host validation applies to all routes",
+            "description": "Browser security check failed",
             "content": {
               "application/json": {
                 "schema": {
@@ -2250,28 +1678,8 @@
               }
             }
           },
-          "404": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Structured error; Host validation applies to all routes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Structured error; Host validation applies to all routes",
+          "413": {
+            "description": "JSON request exceeds 64 KiB",
             "content": {
               "application/json": {
                 "schema": {
@@ -2281,6 +1689,7 @@
             }
           }
         },
+        "description": "Invalid entries are skipped; the count is of records stored, not migrated workspaces.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2298,8 +1707,7 @@
                 },
                 "required": [
                   "manifests"
-                ],
-                "additionalProperties": true
+                ]
               }
             }
           }
@@ -2328,14 +1736,16 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "maxItems": 40
           }
         },
         "required": [
           "type",
-          "message"
-        ],
-        "additionalProperties": true
+          "message",
+          "stage",
+          "logs"
+        ]
       },
       "ErrorResponse": {
         "type": "object",
@@ -2346,37 +1756,45 @@
         },
         "required": [
           "error"
-        ],
-        "additionalProperties": true
+        ]
       },
       "Info": {
         "type": "object",
         "properties": {
           "identity": {
-            "type": "string"
+            "type": "string",
+            "const": "naij-play-manager"
           },
           "manager_version": {
-            "type": "string"
+            "type": "string",
+            "const": "3.2.0"
           },
           "api_version": {
-            "type": "integer"
+            "type": "integer",
+            "const": 1
           },
           "minimum_cli_version": {
-            "type": "string"
+            "type": "string",
+            "const": "3.0.0"
+          },
+          "base_path": {
+            "type": "string",
+            "const": "/nitro"
           }
         },
         "required": [
           "identity",
           "manager_version",
           "api_version",
-          "minimum_cli_version"
-        ],
-        "additionalProperties": true
+          "minimum_cli_version",
+          "base_path"
+        ]
       },
       "Health": {
         "type": "object",
         "properties": {
           "status": {
+            "type": "string",
             "enum": [
               "healthy",
               "unhealthy"
@@ -2385,8 +1803,7 @@
         },
         "required": [
           "status"
-        ],
-        "additionalProperties": true
+        ]
       },
       "Image": {
         "type": "object",
@@ -2395,38 +1812,101 @@
             "type": "string"
           },
           "state": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "missing",
+              "pulling",
+              "ready",
+              "error"
+            ]
           },
-          "id": {
-            "type": "string"
+          "fallback": {
+            "type": "boolean"
+          },
+          "fallback_source": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [],
-        "additionalProperties": true
+        "required": [
+          "name",
+          "state"
+        ]
+      },
+      "Images": {
+        "type": "object",
+        "properties": {
+          "notebook": {
+            "$ref": "#/components/schemas/Image"
+          },
+          "proxy": {
+            "$ref": "#/components/schemas/Image"
+          }
+        },
+        "required": [
+          "notebook",
+          "proxy"
+        ]
       },
       "Competition": {
         "type": "object",
         "properties": {
           "reference": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+            "description": "Canonical org/competition reference; reserved slugs are not accepted."
           },
           "organization": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
           },
           "competition": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
           },
           "title": {
             "type": "string"
           },
           "workspace_state": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "missing",
+              "ready",
+              "running",
+              "stopped",
+              "error"
+            ]
           },
           "image_state": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "missing",
+              "pulling",
+              "ready",
+              "error"
+            ]
           },
           "service_health": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "unknown",
+              "starting",
+              "healthy",
+              "unhealthy",
+              "stopped"
+            ]
+          },
+          "containers": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "workspace": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "jupyter_url": {
             "type": [
@@ -2441,37 +1921,56 @@
             ]
           },
           "images": {
-            "type": "object",
-            "additionalProperties": {
-              "$ref": "#/components/schemas/Image"
-            }
+            "$ref": "#/components/schemas/Images"
+          },
+          "image_fallback": {
+            "type": "boolean"
           },
           "operation": {
-            "$ref": "#/components/schemas/Operation"
+            "$ref": "#/components/schemas/OperationSnapshot"
           },
           "explicit_stopped": {
             "type": "boolean"
+          },
+          "updated_at": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
           }
         },
         "required": [
           "reference"
-        ],
-        "additionalProperties": true
+        ]
       },
       "Event": {
         "type": "object",
         "properties": {
           "sequence": {
-            "type": "integer"
+            "type": "integer",
+            "minimum": 1
           },
           "stage": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "queued",
+              "validating",
+              "pulling",
+              "preparing",
+              "applying",
+              "verifying",
+              "complete",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
           },
           "message": {
             "type": "string"
           },
           "created_at": {
-            "type": "number"
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
           }
         },
         "required": [
@@ -2479,19 +1978,21 @@
           "stage",
           "message",
           "created_at"
-        ],
-        "additionalProperties": true
+        ]
       },
-      "Operation": {
+      "OperationSnapshot": {
         "type": "object",
         "properties": {
           "id": {
             "type": "string"
           },
           "competition": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+            "description": "Canonical org/competition reference; reserved slugs are not accepted."
           },
           "action": {
+            "type": "string",
             "enum": [
               "delete-container",
               "delete-image",
@@ -2505,6 +2006,7 @@
             ]
           },
           "status": {
+            "type": "string",
             "enum": [
               "queued",
               "running",
@@ -2515,20 +2017,35 @@
             ]
           },
           "stage": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "queued",
+              "validating",
+              "pulling",
+              "preparing",
+              "applying",
+              "verifying",
+              "complete",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
           },
           "message": {
             "type": "string"
           },
           "created_at": {
-            "type": "number"
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
           },
           "updated_at": {
-            "type": "number"
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
           },
           "options": {
-            "type": "object",
-            "additionalProperties": true
+            "type": "object"
           },
           "result": {
             "anyOf": [
@@ -2555,25 +2072,6 @@
             "items": {
               "$ref": "#/components/schemas/Event"
             }
-          },
-          "started_at": {
-            "type": [
-              "number",
-              "null"
-            ]
-          },
-          "finished_at": {
-            "type": [
-              "number",
-              "null"
-            ]
-          },
-          "duration": {
-            "type": "number",
-            "minimum": 0
-          },
-          "failure": {
-            "$ref": "#/components/schemas/Error"
           }
         },
         "required": [
@@ -2584,9 +2082,269 @@
           "stage",
           "message",
           "created_at",
-          "updated_at"
+          "updated_at",
+          "options",
+          "result",
+          "error"
+        ]
+      },
+      "Operation": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "competition": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+            "description": "Canonical org/competition reference; reserved slugs are not accepted."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "delete-container",
+              "delete-image",
+              "delete-workspace",
+              "play",
+              "pull",
+              "recreate",
+              "restart",
+              "start",
+              "stop"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "complete",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "validating",
+              "pulling",
+              "preparing",
+              "applying",
+              "verifying",
+              "complete",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
+          },
+          "updated_at": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
+          },
+          "options": {
+            "type": "object"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Competition"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Error"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Event"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "competition",
+          "action",
+          "status",
+          "stage",
+          "message",
+          "created_at",
+          "updated_at",
+          "options",
+          "result",
+          "error",
+          "events"
+        ]
+      },
+      "OperationFailure": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 2048
+          }
+        },
+        "required": [
+          "type",
+          "message"
         ],
-        "additionalProperties": true
+        "additionalProperties": false
+      },
+      "OperationSummary": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "competition": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+            "description": "Canonical org/competition reference; reserved slugs are not accepted."
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "delete-container",
+              "delete-image",
+              "delete-workspace",
+              "play",
+              "pull",
+              "recreate",
+              "restart",
+              "start",
+              "stop"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "running",
+              "complete",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "validating",
+              "pulling",
+              "preparing",
+              "applying",
+              "verifying",
+              "complete",
+              "failed",
+              "cancelled",
+              "interrupted"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "created_at": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
+          },
+          "updated_at": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Unix time in seconds."
+          },
+          "started_at": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Time of the first running stage event, or null if never started."
+          },
+          "finished_at": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Time of the terminal update, or null while queued or running."
+          },
+          "duration": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Elapsed seconds since start, frozen at finish; zero if never started."
+          },
+          "failure": {
+            "$ref": "#/components/schemas/OperationFailure"
+          }
+        },
+        "required": [
+          "id",
+          "competition",
+          "action",
+          "status",
+          "stage",
+          "message",
+          "created_at",
+          "updated_at",
+          "started_at",
+          "finished_at",
+          "duration"
+        ],
+        "additionalProperties": false
+      },
+      "OperationsPage": {
+        "type": "object",
+        "properties": {
+          "operations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OperationSummary"
+            },
+            "maxItems": 200
+          },
+          "next_offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 100000,
+            "description": "Offset of the next page, or null when no further page is available."
+          }
+        },
+        "required": [
+          "operations",
+          "next_offset"
+        ],
+        "additionalProperties": false
       },
       "ActionOptions": {
         "type": "object",
@@ -2595,28 +2353,32 @@
             "type": [
               "boolean",
               "null"
-            ]
+            ],
+            "description": "Null or omitted selects GPU automatically."
           },
           "pull": {
+            "type": "string",
             "enum": [
               "always",
               "missing",
               "never"
-            ]
+            ],
+            "default": "missing"
           },
           "wait_timeout": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "default": 120
           },
           "force": {
             "type": "boolean"
           },
           "confirm_ref": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+            "description": "Canonical org/competition reference; reserved slugs are not accepted."
           }
-        },
-        "required": [],
-        "additionalProperties": true
+        }
       },
       "Accepted": {
         "type": "object",
@@ -2625,32 +2387,45 @@
             "type": "string"
           },
           "operation": {
-            "$ref": "#/components/schemas/Operation"
+            "$ref": "#/components/schemas/OperationSnapshot"
           }
         },
         "required": [
           "operation_id",
           "operation"
-        ],
-        "additionalProperties": true
+        ]
       },
       "Credentials": {
         "type": "object",
         "properties": {
           "access_token": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1,
+            "writeOnly": true
           },
           "refresh_token": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1,
+            "writeOnly": true
           },
           "username": {
             "type": "string"
           },
           "access_token_exp": {
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Unix time in seconds."
           },
           "refresh_token_exp": {
-            "type": "number"
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "Unix time in seconds."
           },
           "api_base_url": {
             "type": "string"
@@ -2659,36 +2434,43 @@
         "required": [
           "access_token",
           "refresh_token"
-        ],
-        "additionalProperties": true
+        ]
       },
       "Login": {
         "type": "object",
         "properties": {
           "username": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
           },
           "password": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "writeOnly": true
           }
         },
         "required": [
           "username",
           "password"
-        ],
-        "additionalProperties": true
+        ]
       },
       "Adoption": {
         "type": "object",
         "properties": {
           "organization": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
           },
           "competition": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$"
           },
           "reference": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?/[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$",
+            "description": "Canonical org/competition reference; reserved slugs are not accepted."
           },
           "project": {
             "type": "string"
@@ -2700,7 +2482,11 @@
             "type": "boolean"
           },
           "workspace_kind": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "container-layer",
+              "volume"
+            ]
           },
           "workspace_volume": {
             "type": "string"
@@ -2715,8 +2501,47 @@
             "type": "boolean"
           }
         },
-        "required": [],
-        "additionalProperties": true
+        "required": [
+          "organization",
+          "competition"
+        ]
+      },
+      "SSEEvent": {
+        "type": "object",
+        "properties": {
+          "event": {
+            "type": "string",
+            "enum": [
+              "sync",
+              "refresh"
+            ]
+          },
+          "data": {
+            "type": "object",
+            "maxProperties": 0
+          },
+          "retry": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Reconnect delay in milliseconds, sent at connection start."
+          }
+        },
+        "required": [
+          "event",
+          "data"
+        ],
+        "additionalProperties": false
+      },
+      "LogLine": {
+        "type": "object",
+        "properties": {
+          "line": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "line"
+        ]
       }
     },
     "securitySchemes": {

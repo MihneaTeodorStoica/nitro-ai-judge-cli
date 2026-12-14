@@ -53,10 +53,15 @@ workspace volume, because container runtimes cannot add labels to an existing vo
 
 Compose files are generated and submitted with argument arrays. User values
 never enter shell command strings. The fixed volume-population helper receives
-content through stdin. Image names remain:
+content through stdin. New pulls prefer the official competition images:
 
-- `nitroai/{org}-{competition}-notebook:latest`
-- `nitroai/{org}-{competition}-judge-proxy:latest`
+- `nitroai/{org}_{competition}_notebook:latest`
+- `nitroai/{org}_{competition}_judge-proxy:latest`
+
+If the registry confirms that an official image is missing, Play tries its
+legacy hyphenated name before the pinned fallback. Authentication and network
+errors do not trigger this fallback. The `missing` and `never` pull policies
+reuse valid cached images, including saved legacy pairs; `never` does not pull.
 
 GPU auto-detection, explicit require/disable modes, pull policies, proxy
 environment variables, service capabilities, timeouts, and `/home/jovyan`
@@ -69,15 +74,20 @@ The checked-in [OpenAPI 3.1 contract](play-manager.openapi.json) is served at
 applies). `manager/openapi.py` generates it using only the standard library;
 unit tests validate the schema, checked-in copy, and registered route parity.
 It describes bearer/session authentication, CSRF plus Origin requirements,
-202 receipts, errors, SSE and NDJSON framing. Streaming routes use
-`x-stream-format` extensions. No runtime OpenAPI dependency is installed.
+202 receipts, and error responses. Streaming routes specify SSE or NDJSON
+framing with `x-stream-format` and link to the decoded event or line schema
+with `x-stream-item-schema`. No runtime OpenAPI dependency is installed.
 
-`GET /nitro/api/v1/operations` is authenticated and returns bounded redacted
-summaries plus `next_offset`. Filters are `competition`, `action`, and `status`;
-`limit` is 1–200 and `offset` is nonnegative. Summaries include created/started/
-finished timestamps, duration, stage, and bounded failure text, but no option,
-result, event, or log payloads. `naij play operations` exposes those filters;
-`naij play operation ID [--wait | --cancel]` uses the exact operation ID.
+`GET /nitro/api/v1/operations` is authenticated and returns redacted summaries
+ordered by newest creation time, with descending operation ID breaking ties.
+Filters are `competition`, `action`, and `status`; `limit` is 1–200 and `offset`
+is 0–100000. `next_offset` is `null` when no further page is available within
+that bound. Summaries include creation and update timestamps, stage, elapsed
+seconds, and bounded failure text, but no options, results, events, or logs.
+Start and finish timestamps are `null` until those phases occur; elapsed time
+is zero until an operation starts and stops increasing at its terminal update.
+`naij play operations` exposes the filters; `naij play operation ID [--wait |
+--cancel]` uses the exact operation ID.
 
 Competition slugs must already be canonical lowercase Nitro slugs; invalid,
 reserved, or ambiguous values are rejected. Every long action returns HTTP 202
@@ -89,10 +99,13 @@ API v1 exposes manager info/health, competition lists/details/images/open
 routes, actions, logs and log following, operation snapshots/cancellation, and
 credential synchronization. `GET /nitro/api/v1/events` streams a `sync` event
 on connection, coalesced `refresh` invalidations, and 15-second keepalives.
-`GET /nitro/api/v1/competitions?cached=true` returns SQLite snapshots without
-Docker discovery or Nitro requests. Info, health, the contract, and the dashboard
-login endpoint are public. Other API routes require the private CLI bearer or a
-browser session.
+`GET /nitro/api/v1/competitions?cached=true` skips Docker discovery and does not
+contact Nitro unless `refresh=true` is also set. Info, health, and the contract
+are public API routes. Health checks access to the manager state store, not the
+health of each competition. The separate dashboard sign-in page is public, but
+connecting a Nitro account through `/nitro/api/v1/login` requires manager
+authentication. The other API routes accept the private CLI bearer or a browser
+session, except browser logout, which is available only to LAN browser sessions.
 
 The dashboard uses one event stream after its first load and silently fetches
 the cached snapshot after invalidation. Manual Refresh remains the full Docker

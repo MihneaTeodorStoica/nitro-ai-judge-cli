@@ -630,6 +630,44 @@ class CompletionTests(unittest.TestCase):
         self.assertIn("--bind", install)
         self.assertIn("--tls-cert", install)
 
+    def test_play_completion_mirrors_detach_and_conflicts(self) -> None:
+        context = self.context()
+        for interactive in (False, True):
+            with self.subTest(interactive=interactive):
+                def complete(*words):
+                    return completion.candidates(list(words), context, interactive=interactive)
+
+                for action in (
+                    "play", "up", "recreate", "pull", "start", "stop", "restart", "down",
+                    "delete-container", "delete-image", "delete-workspace",
+                ):
+                    self.assertIn("--detach", complete("play", action, ""))
+                self.assertIn("--detach", complete("play", "acme/open", ""))
+                self.assertIn("--volumes", complete("play", "down", ""))
+                self.assertNotIn("--detach", complete("play", "up", "--open", ""))
+                self.assertNotIn("--open", complete("play", "recreate", "--detach", ""))
+                self.assertNotIn("--open", complete("play", "--detach", ""))
+                self.assertEqual(complete("play", "up", "acme", "o"), ["Open"])
+
+    def test_play_history_completion_has_filters_not_contest_positionals(self) -> None:
+        context = self.context()
+        for interactive in (False, True):
+            with self.subTest(interactive=interactive):
+                def complete(*words):
+                    return completion.candidates(list(words), context, interactive=interactive)
+
+                self.assertEqual(complete("play", "ls", ""), ["--help", "--json"])
+                self.assertEqual(complete("play", "operations", "acme"), [])
+                self.assertEqual(complete("play", "operations", "--competition", "beta/"), ["Beta/Cup"])
+                self.assertEqual(complete("play", "operations", "--status", "run"), ["running"])
+                self.assertEqual(
+                    complete("play", "operations", "--action=delete-w"),
+                    ["--action=delete-workspace"],
+                )
+                self.assertEqual(complete("play", "operation", "acme"), [])
+                self.assertEqual(complete("play", "operation", "op-2", "--wait", ""), ["--help"])
+                self.assertEqual(complete("play", "operation", "--cancel", ""), ["--help"])
+
     def test_completion_with_supplied_context_performs_no_state_or_network_io(self) -> None:
         context = self.context()
         with patch.object(completion, "load_context", side_effect=AssertionError("state")):

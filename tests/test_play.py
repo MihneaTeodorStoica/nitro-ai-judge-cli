@@ -842,6 +842,39 @@ class ManagerClientTests(unittest.TestCase):
         with patch.object(client, "_request", return_value={"competitions": []}):
             self.assertEqual(client.competitions(), [])
 
+    def test_action_requires_a_202_with_an_operation_id(self) -> None:
+        client = ManagerClient("http://localhost", "token")
+        for status, body, error in (
+            (202, b'{"operation_id":"accepted"}', None),
+            (200, b'{"operation_id":"not-accepted"}', "expected 202"),
+            (202, b'{"operation_id":null}', "did not return an operation ID"),
+        ):
+            response = io.BytesIO(body)
+            response.status = status
+            with self.subTest(status=status, body=body), patch("urllib.request.urlopen", return_value=response):
+                if error is None:
+                    self.assertEqual(client.action("org", "contest", "play")["operation_id"], "accepted")
+                else:
+                    with self.assertRaisesRegex(play.ManagerConnectionError, error):
+                        client.action("org", "contest", "play")
+
+    def test_operation_id_is_sent_as_one_path_segment(self) -> None:
+        client = ManagerClient("http://localhost", "token")
+        operation_id = "case/sensitive?id+1"
+        path = "/nitro/api/v1/operations/case%2Fsensitive%3Fid%2B1"
+
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                response = io.BytesIO(json.dumps({"id": operation_id}).encode())
+                response.status = 200
+                with patch("urllib.request.urlopen", return_value=response) as urlopen:
+                    operation = client.cancel(operation_id) if cancel else client.operation(operation_id)
+
+                self.assertEqual(operation["id"], operation_id)
+                request = urlopen.call_args.args[0]
+                self.assertEqual(request.selector, f"{path}/cancel" if cancel else path)
+                self.assertEqual(request.get_method(), "POST" if cancel else "GET")
+
     def test_wait_operation_honors_local_stop_without_remote_cancel(self) -> None:
         client = ManagerClient("http://localhost", "token")
         stop_event = threading.Event()

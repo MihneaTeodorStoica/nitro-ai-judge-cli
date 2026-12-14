@@ -32,7 +32,13 @@ from ..play_protocol import (
     validate_competition,
 )
 from .backend import Backend, DockerBackend, LABEL_PREFIX, redact
-from .store import ManagerStore
+from .store import (
+    HISTORY_FAILURE_TYPE_LIMIT,
+    HISTORY_MAX_OFFSET,
+    HISTORY_MESSAGE_LIMIT,
+    HISTORY_PAGE_LIMIT,
+    ManagerStore,
+)
 
 
 PUBLIC_API_PATHS = {
@@ -812,14 +818,22 @@ async def operations(request: web.Request) -> web.Response:
         limit = int(request.query.get("limit", "50"))
     except ValueError:
         raise WireError(ErrorType.INVALID_REQUEST.value, "limit must be an integer", status=400)
-    if not 1 <= limit <= 200:
-        raise WireError(ErrorType.INVALID_REQUEST.value, "limit must be between 1 and 200", status=400)
+    if not 1 <= limit <= HISTORY_PAGE_LIMIT:
+        raise WireError(
+            ErrorType.INVALID_REQUEST.value,
+            f"limit must be between 1 and {HISTORY_PAGE_LIMIT}",
+            status=400,
+        )
     try:
         offset = int(request.query.get("offset", "0"))
     except ValueError:
         raise WireError(ErrorType.INVALID_REQUEST.value, "offset must be an integer", status=400)
-    if not 0 <= offset <= 100000:
-        raise WireError(ErrorType.INVALID_REQUEST.value, "offset must be between 0 and 100000", status=400)
+    if not 0 <= offset <= HISTORY_MAX_OFFSET:
+        raise WireError(
+            ErrorType.INVALID_REQUEST.value,
+            f"offset must be between 0 and {HISTORY_MAX_OFFSET}",
+            status=400,
+        )
     status = request.query.get("status")
     if status is not None and status not in TERMINAL_OPERATION_STATES | {"queued", "running"}:
         raise WireError(ErrorType.INVALID_REQUEST.value, "unknown operation status", status=400)
@@ -832,19 +846,22 @@ async def operations(request: web.Request) -> web.Response:
     action = request.query.get("action")
     if action is not None and action not in ACTION_NAMES:
         raise WireError(ErrorType.INVALID_REQUEST.value, "unknown operation action", status=400)
-    filters = {key: value for key, value in {"offset": offset, "status": status, "competition": competition, "action": action}.items() if value}
-    # History is a summary, not a dump of saved options, results or log buffers.
-    keys = ("id", "competition", "action", "status", "stage", "message", "created_at", "updated_at", "started_at", "finished_at", "duration")
-    values = []
-    for item in request.app["store"].operations(limit=limit, **filters):
-        summary = {key: redact(value)[:2048] if isinstance(value, str) else value
-                   for key in keys if (value := item.get(key)) is not None}
-        error = item.get("error")
-        if isinstance(error, dict) and item.get("status") in {"failed", "cancelled", "interrupted"}:
-            summary["failure"] = {"type": redact(str(error.get("type") or "operation_failed")),
-                                  "message": redact(str(error.get("message") or "Operation failed"))[:2048]}
-        values.append(summary)
-    return web.json_response({"operations": values, "next_offset": offset + limit if len(values) == limit else None})
+    values = request.app["store"].operations(
+        limit=limit, offset=offset, status=status, competition=competition, action=action,
+        include_extra=True,
+    )
+    next_offset = None
+    if len(values) > limit:
+        values.pop()
+        if offset + limit <= HISTORY_MAX_OFFSET:
+            next_offset = offset + limit
+    for item in values:
+        item["message"] = redact(item["message"])[:HISTORY_MESSAGE_LIMIT]
+        failure = item.get("failure")
+        if failure is not None:
+            failure["type"] = redact(failure["type"])[:HISTORY_FAILURE_TYPE_LIMIT]
+            failure["message"] = redact(failure["message"])[:HISTORY_MESSAGE_LIMIT]
+    return web.json_response({"operations": values, "next_offset": next_offset})
 
 
 async def operation_detail(request: web.Request) -> web.Response:
