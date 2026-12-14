@@ -28,7 +28,7 @@ MANAGER_ACTIONS = (
     "uninstall", "purge", "sync-credentials",
 )
 OPTION_GROUPS = {
-    "login": (("--username",), ("--password-stdin",), ("--help",)),
+    "login": (("--username",), ("--password-stdin",), ("--jupyter-url",), ("--help",)),
     "tui": (("--help",),),
     "contests": (
         ("--page",), ("--page-size",), ("--all-pages",), ("--all",),
@@ -92,7 +92,7 @@ PLAY_OPTION_GROUPS = {
     "manager-purge": (("--force",), ("--help",)),
 }
 VALUE_OPTIONS = {
-    "login": {"--username"},
+    "login": {"--username", "--jupyter-url"},
     "contests": {"--page", "--page-size"},
     "download-data": {"-c", "--category", "-d", "--out-dir", "-o", "--output"},
     "play": {

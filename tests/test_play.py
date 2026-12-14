@@ -787,12 +787,46 @@ class ManagerConfigurationTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][-3:], ["up", "-d", "--remove-orphans"])
 
     def test_credentials_are_normalized_and_bounded(self) -> None:
-        value = normalized_credentials(
-            {"accessToken": "access", "refreshToken": "refresh", "username": "person", "cookies": ["ignored"]}
+        saved = {
+            "accessToken": "access",
+            "refreshToken": "refresh",
+            "username": "person",
+            "api_base_url": "HTTPS://Judge.example:443/api/v1/",
+            "cookies": ["ignored"],
+            "jupyter_login": "notebook-session",
+        }
+        with (
+            patch.object(play_manager_lifecycle, "load_state", return_value=saved),
+            patch.object(ManagerClient, "from_state") as from_state,
+        ):
+            self.assertTrue(play_manager_lifecycle.sync_manager_credentials())
+        self.assertEqual(
+            from_state.return_value.put_credentials.call_args.args[0],
+            {
+                "access_token": "access",
+                "refresh_token": "refresh",
+                "access_token_exp": None,
+                "refresh_token_exp": None,
+                "username": "person",
+                "api_base_url": "https://judge.example/api/v1",
+            },
         )
-        self.assertEqual(value["access_token"], "access")
-        self.assertEqual(value["refresh_token"], "refresh")
-        self.assertNotIn("cookies", value)
+        self.assertEqual(normalized_credentials({})["api_base_url"], "https://judge.nitro-ai.org/api")
+
+    def test_invalid_saved_api_scope_does_not_sync_credentials_to_default(self) -> None:
+        saved = {
+            "access_token": "access",
+            "refresh_token": "refresh",
+            "api_base_url": "https://judge.example/api?key=secret",
+        }
+        with (
+            patch.object(play_manager_lifecycle, "load_state", return_value=saved),
+            patch.object(ManagerClient, "from_state") as from_state,
+        ):
+            self.assertFalse(play_manager_lifecycle.sync_manager_credentials(required=False))
+            with self.assertRaisesRegex(RuntimeError, "Login synchronization required"):
+                play_manager_lifecycle.sync_manager_credentials()
+        from_state.assert_not_called()
 
 
 class ManagerClientTests(unittest.TestCase):

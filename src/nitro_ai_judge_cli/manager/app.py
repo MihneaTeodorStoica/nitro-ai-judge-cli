@@ -59,7 +59,13 @@ HOP_HEADERS = {
 JUDGE_API_URL = "https://judge.nitro-ai.org/api"
 REMOTE_COMPETITION_PAGE_SIZE = 200
 SESSION_COOKIE = "naij_manager_session"
+JUPYTER_LOGIN_COOKIE = "jupyter_login"
 SESSION_SECONDS = 12 * 3600
+HTTP_TIMEOUT_SECONDS = 30
+PROXY_SUBMIT_PATH = re.compile(r"task/[^/]+/submit")
+PROXY_SUBMIT_TIMEOUT = ClientTimeout(
+    total=900, connect=HTTP_TIMEOUT_SECONDS, sock_connect=HTTP_TIMEOUT_SECONDS
+)
 SSE_KEEPALIVE_SECONDS = 15
 SSE_QUEUE_SIZE = 1
 DOCKER_EVENT_DEBOUNCE = 0.3
@@ -409,6 +415,7 @@ async def _remote_competitions(
             async with session.post(
                 f"{base}/auth/refreshToken",
                 data={"refreshToken": credentials["refresh_token"]},
+                allow_redirects=False,
             ) as refreshed:
                 if refreshed.status != 200:
                     return [], True
@@ -464,6 +471,7 @@ async def _remote_competition_pages(
                 "featured": featured,
             },
             headers=headers,
+            allow_redirects=False,
         ) as response:
             if response.status != 200:
                 return [], response.status
@@ -1044,7 +1052,7 @@ def _forward_headers(request: web.Request, target_host: str) -> dict[str, str]:
             cookies = [
                 part.strip()
                 for part in value.split(";")
-                if part.strip().partition("=")[0] != SESSION_COOKIE
+                if part.partition("=")[0].strip() != SESSION_COOKIE
             ]
             if not cookies:
                 continue
@@ -1129,14 +1137,21 @@ async def reverse_proxy(request: web.Request) -> web.StreamResponse:
     if request.headers.get("Upgrade", "").lower() == "websocket":
         return await _proxy_websocket(request, target, headers)
     session: ClientSession = request.app["http"]
+    timeout = (
+        PROXY_SUBMIT_TIMEOUT
+        if role == "proxy" and request.method == "POST" and PROXY_SUBMIT_PATH.fullmatch(tail)
+        else session.timeout
+    )
     async with session.request(
         request.method,
         target,
         headers=headers,
         data=request.content if request.can_read_body else None,
         allow_redirects=False,
+        timeout=timeout,
     ) as upstream:
-        stable_prefix = f"{BASE_PATH}/competitions/{org}/{competition}/{role}/"
+        competition_prefix = f"{BASE_PATH}/competitions/{org}/{competition}/"
+        stable_prefix = f"{competition_prefix}{role}/"
         response_headers: list[tuple[str, str]] = []
         for key, value in upstream.headers.items():
             lowered = key.lower()
@@ -1154,8 +1169,14 @@ async def reverse_proxy(request: web.Request) -> web.StreamResponse:
                 elif value.startswith("/") and not value.startswith(stable_prefix):
                     value = stable_prefix + value.lstrip("/")
             elif lowered == "set-cookie":
-                value = re.sub(r"(?i);\s*Domain=[^;]+", "", value)
-                if role == "proxy":
+                cookie = value.partition("=")[0].strip()
+                if cookie == SESSION_COOKIE:
+                    continue
+                value = re.sub(r"(?i);\s*Domain\s*=[^;]*", "", value)
+                if cookie == JUPYTER_LOGIN_COOKIE:
+                    value = re.sub(r"(?i);\s*Path\s*=[^;]*", "", value)
+                    value += f"; Path={competition_prefix}"
+                elif role == "proxy":
                     if re.search(r"(?i);\s*Path=/($|;)", value):
                         value = re.sub(
                             r"(?i)(;\s*Path=)/(?=$|;)",
@@ -1210,7 +1231,7 @@ def _docker_event_competitions(
     if str(event.get("Type") or "").lower() != "image":
         return set()
     candidates = {
-        str(value)
+        str(value).removeprefix("docker.io/")
         for value in (
             attributes.get("name"),
             attributes.get("image"),
@@ -1220,13 +1241,13 @@ def _docker_event_competitions(
         if value
     }
     matches = set()
-    backend = app["backend"]
     for snapshot in app["store"].competitions():
         reference = str(snapshot.get("reference") or "")
         if "/" not in reference:
             continue
         org, competition = reference.split("/", 1)
-        expected = set(backend.image_names(org, competition))
+        primary, legacy = DockerBackend.competition_image_pairs(org, competition)
+        expected = {*primary, *legacy}
         for image in (snapshot.get("images") or {}).values():
             if isinstance(image, dict) and image.get("name"):
                 expected.add(str(image["name"]))
@@ -1282,9 +1303,27 @@ async def _watch_docker_events(app: web.Application) -> None:
         backoff = min(backoff * 2, 30)
 
 
+async def _reject_websocket_redirect(
+    _: ClientSession, _context: Any, params: aiohttp.TraceRequestRedirectParams
+) -> None:
+    # ws_connect does not expose allow_redirects. Do not replay notebook headers
+    # to a different endpoint if the upstream refuses the handshake.
+    if params.headers.get("Upgrade", "").lower() == "websocket":
+        params.response.release()
+        raise WireError(
+            ErrorType.OPERATION_FAILED.value,
+            "The upstream WebSocket handshake redirected",
+            status=502,
+        )
+
+
 async def on_startup(app: web.Application) -> None:
+    trace = aiohttp.TraceConfig()
+    trace.on_request_redirect.append(_reject_websocket_redirect)
     app["http"] = ClientSession(
-        timeout=ClientTimeout(total=30), cookie_jar=aiohttp.DummyCookieJar()
+        timeout=ClientTimeout(total=HTTP_TIMEOUT_SECONDS),
+        cookie_jar=aiohttp.DummyCookieJar(),
+        trace_configs=[trace],
     )
     await _refresh_runtime(app)
     if callable(getattr(app["backend"], "watch_events", None)):

@@ -31,6 +31,10 @@ class StatePaths:
         return os.path.join(self.root, "state.json")
 
     @property
+    def cloud_session(self) -> str:
+        return os.path.join(self.root, "cloud-session.json")
+
+    @property
     def context(self) -> str:
         return os.path.join(self.root, "context.json")
 

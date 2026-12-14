@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import sys
 import time
 import urllib.parse
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, Iterator
 
-from . import config
+from . import cloud, config
 from .api import (
     allows_public_fallback,
     api_request_text,
     body_json,
     error_preview,
     header_value,
+    normalized_api_base,
     parse_singlefetch,
     request_text,
 )
@@ -323,6 +327,168 @@ def load_submission_metadata(
     data = body_json(body)
     return data if isinstance(data, dict) else None
 
+class SubmissionPathError(RuntimeError):
+    def __init__(self, field: str, message: str):
+        super().__init__(message)
+        self.field = field
+
+
+class ProxySubmissionError(RuntimeError):
+    def __init__(self, message: str, output: str = ""):
+        super().__init__(message)
+        self.output = output
+
+
+def validate_submission_paths(output: str, source: str | None, *, proxy: bool) -> None:
+    if not output:
+        raise SubmissionPathError("output", "Enter an output file.")
+    if proxy and not source:
+        raise SubmissionPathError("source", "Enter a source file (--source is required for the submission proxy).")
+
+
+def _workspace_path(value: str, workspace: str, *, field: str) -> str:
+    error = SubmissionPathError(
+        field, f"The {field} file must be inside the notebook workspace ({workspace})."
+    )
+    if (
+        "\\" in value
+        or PureWindowsPath(value).drive
+        or ".." in value.split("/")
+        or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value)
+    ):
+        raise error
+    root = PurePosixPath(workspace)
+    path = root / value[2:] if value.startswith("~/") else PurePosixPath(value)
+    if path.is_absolute():
+        try:
+            path = path.relative_to(root)
+        except ValueError:
+            raise error from None
+    if not path.parts or value == "~":
+        raise error
+    return path.as_posix()
+
+
+def _proxy_feedback(value: Any, secrets: tuple[str, ...], limit: int) -> str:
+    if not isinstance(value, str):
+        return ""
+    for secret in secrets:
+        if secret:
+            value = value.replace(secret, "[redacted]")
+    truncated = len(value) > limit
+    text = "".join(char for char in value[:limit] if char.isprintable() or char in "\n\t").strip()
+    return f"{text}\n[truncated]" if truncated else text
+
+
+async def _proxy_post(
+    url: str, headers: dict[str, str], payload: dict[str, str]
+) -> tuple[int, str]:
+    import aiohttp
+
+    timeout = aiohttp.ClientTimeout(total=900, connect=30, sock_connect=30, ceil_threshold=901)
+    limit = 1024 * 1024
+    try:
+        async with aiohttp.ClientSession(
+            timeout=timeout, cookie_jar=aiohttp.DummyCookieJar(), auto_decompress=False
+        ) as transport:
+            async with transport.post(
+                url, headers=headers, json=payload, allow_redirects=False
+            ) as response:
+                body = bytearray()
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    if len(body) + len(chunk) > limit:
+                        raise ProxySubmissionError(
+                            "Proxy receipt exceeded the response limit. Check `naij submissions` before retrying."
+                        )
+                    body.extend(chunk)
+                return response.status, body.decode("utf-8", errors="replace")
+    except (asyncio.TimeoutError, aiohttp.ClientError, OSError):
+        raise ProxySubmissionError(
+            "The submission proxy did not return a complete receipt. Check `naij submissions` before retrying."
+        ) from None
+
+
+def _submit_through_proxy(
+    bearer: str, task_id: str, output: str, source: str, note: str, *, expand_legacy_paths: bool
+) -> dict[str, Any]:
+    proxy_url = normalized_api_base(config.runtime().api_base_url)
+    if proxy_url is None:
+        raise ProxySubmissionError("Invalid Contestant Cloud submission proxy URL.")
+    if not bearer or any(not 33 <= ord(char) <= 126 for char in bearer):
+        raise ProxySubmissionError("Invalid Judge access token. Sign in again before submitting.")
+    headers = {"Accept-Encoding": "identity"}
+    if origin := cloud.relay_origin(proxy_url):
+        headers["Origin"] = origin
+    session = cloud.load_session(proxy_url, get_username(load_state()))
+    command = cloud.sign_in_command(proxy_url)
+    secrets = (bearer,)
+    if session is not None:
+        command = cloud.sign_in_command(proxy_url, session.pair.notebook_url)
+        output = _workspace_path(output, session.workspace, field="output")
+        source = _workspace_path(source, session.workspace, field="source")
+        cloud.revalidate_session(session, bearer)
+        headers["Cookie"] = session.cookie_header
+        secrets += (session.cookie_header.partition("=")[2],)
+
+    status, body, _ = api_request_text(
+        path="/submission-status", bearer=bearer, headers=headers,
+        timeout=5, follow_redirects=False,
+    )
+    if status == 200:
+        state = body_json(body)
+        if not isinstance(state, dict) or type(state.get("running")) is not bool:
+            raise ProxySubmissionError("Invalid response from the submission-status endpoint.")
+        if state["running"]:
+            raise ProxySubmissionError("A submission is already running on this proxy. Wait for it to finish.")
+        if session is None:
+            raise cloud.CloudSessionRequired(f"Sign in to the Contestant Cloud notebook first: {command}")
+    elif status in {301, 302, 303, 307, 308}:
+        raise cloud.CloudSessionRequired(f"Notebook session is unavailable. Sign in again: {command}")
+    elif session is not None or status not in {404, 405}:
+        reason = f"HTTP {status}" if status else "unreachable"
+        raise ProxySubmissionError(f"Could not check the submission proxy ({reason}); no submission sent.")
+    elif expand_legacy_paths:
+        output = os.path.normpath(os.path.expanduser(output))
+        source = os.path.normpath(os.path.expanduser(source))
+
+    # The short status check never sends a POST or cancels active work.
+    headers["Authorization"] = f"Bearer {bearer}"
+    path = f"/task/{urllib.parse.quote(str(task_id), safe='')}/submit"
+    status, raw = asyncio.run(_proxy_post(proxy_url + path, headers, {
+        "outputPath": output, "sourceCodePath": source, "note": note,
+    }))
+    parsed = body_json(raw)
+    fields = parsed if isinstance(parsed, dict) else {}
+    output_text = _proxy_feedback(fields.get("prejudgingScriptOutput"), secrets, 8192)
+    message = _proxy_feedback(fields.get("error") or fields.get("message") or fields.get("detail"), secrets, 512)
+    if status in {301, 302, 303, 307, 308} or (
+        status in {400, 401, 403, 502}
+        and "redirected to login" in message.casefold()
+    ):
+        raise cloud.CloudSessionRequired(f"Notebook session was lost. Sign in again: {command}")
+    if not 200 <= status < 300:
+        raise ProxySubmissionError(f"HTTP {status}: {message}" if message else f"HTTP {status}", output_text)
+    if not isinstance(parsed, dict):
+        raise ProxySubmissionError(
+            "Could not parse submission response. Check `naij submissions` before retrying.", output_text,
+        )
+    if not _submission_id(parsed):
+        raise ProxySubmissionError(
+            "Submission response did not contain an ID. Check `naij submissions` before retrying.", output_text,
+        )
+    parsed.pop("error", None)
+    parsed.pop("detail", None)
+    if message:
+        parsed["message"] = message
+    else:
+        parsed.pop("message", None)
+    if output_text:
+        parsed["prejudgingScriptOutput"] = output_text
+    else:
+        parsed.pop("prejudgingScriptOutput", None)
+    return parsed
+
+
 def create_submission(
     cookies: tuple[str, str],
     bearer: str,
@@ -332,25 +498,17 @@ def create_submission(
     output_path: str,
     source_path: str | None,
     note: str,
+    *,
+    expand_legacy_paths: bool = False,
 ) -> dict[str, Any]:
     note = note.strip() or "naij"
-    if config.runtime().submission_proxy:
-        if not source_path:
-            raise RuntimeError("--source is required when using the submission proxy")
-        payload = {
-            "outputPath": output_path,
-            "sourceCodePath": source_path,
-            "note": note,
-        }
-        status, body, _ = api_request_text(
-            path=f"/task/{task_id}/submit",
-            bearer=bearer,
-            method="POST",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            timeout=300,
+    proxy = config.runtime().submission_proxy
+    validate_submission_paths(output_path, source_path, proxy=proxy)
+    if proxy:
+        assert source_path is not None
+        return _submit_through_proxy(
+            bearer, task_id, output_path, source_path, note, expand_legacy_paths=expand_legacy_paths,
         )
-        return _submission_response(status, body)
 
     task_path = f"/organization/{org}/competition/{comp}/task/{task_id}"
     status, body, _ = api_request_text(path=task_path, bearer=bearer)
@@ -700,9 +858,16 @@ def cmd_submit(
             cookies, bearer, org, comp, task_id, output_path, source_path, note
         )
     except (RuntimeError, OSError) as e:
-        print(f"Error: {e}")
+        print(f"Error: {e}", file=sys.stderr)
+        if isinstance(e, ProxySubmissionError) and e.output:
+            print(e.output, file=sys.stderr)
         return 1
 
+    if config.runtime().submission_proxy:
+        if message := submission.get("message"):
+            print(message)
+        if script_output := submission.get("prejudgingScriptOutput"):
+            print(script_output)
     created_submission_id = _submission_id(submission)
     index = submission.get("submissionConsumptionIndex")
     print(f"Submission ID: {created_submission_id}")

@@ -51,6 +51,7 @@ class TUIPilotAdditionsTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
 
                 self.assertIsInstance(app.screen, tui.SubmitScreen)
+                self.assertEqual(app.focused.id, "submit-source")
                 self.assertIn(
                     "Enter a source file",
                     str(app.screen.query_one("#submit-error", Static).content),
@@ -63,6 +64,63 @@ class TUIPilotAdditionsTests(unittest.IsolatedAsyncioTestCase):
 
                 create.assert_called_once()
                 self.assertEqual(create.call_args.args[5:7], ("answer.csv", "solution.py"))
+
+    async def test_notebook_session_loss_restores_draft_without_retry(self) -> None:
+        self.cache_selection()
+        command = "naij --api-url https://proxy.example --submission-proxy login --jupyter-url https://notebook.example"
+        with (
+            self.auth_patches(contests=[CONTEST], tasks=TASKS),
+            patch.object(tui, "runtime", return_value=SimpleNamespace(submission_proxy=True)),
+            patch.object(tui, "create_submission", side_effect=tui.CloudSessionRequired(command)) as create,
+        ):
+            app = tui.NitroTUI()
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause(.2)
+                await pilot.press("s")
+                await pilot.pause()
+                await pilot.press("enter", "enter", "enter")
+                self.assertEqual(app.focused.id, "submit-output")
+                fields = {"output": "~/My Folder/model.bin", "source": "notebook source.py", "note": "fixture note"}
+                app.screen.query_one("#submit-output", Input).value = fields["output"]
+                await pilot.click("#submit-confirm")
+                self.assertEqual(app.focused.id, "submit-source")
+                create.assert_not_called()
+                for key in ("source", "note"):
+                    app.screen.query_one(f"#submit-{key}", Input).value = fields[key]
+                await pilot.press("enter", "enter")
+                await pilot.pause(.2)
+                self.assertIsInstance(app.screen, tui.SubmitScreen)
+                self.assertIn(command, str(app.screen.query_one("#submit-error", Static).content))
+                for key, value in fields.items():
+                    self.assertEqual(app.screen.query_one(f"#submit-{key}", Input).value, value)
+                create.assert_called_once()
+                await pilot.press("escape")
+
+    async def test_proxy_script_output_stays_visible_and_scrollable(self) -> None:
+        self.cache_selection()
+        output = "[red] literal message\n" + "\n".join(f"script line {n}" for n in range(50))
+        with (
+            self.auth_patches(contests=[CONTEST], tasks=TASKS),
+            patch.object(tui, "runtime", return_value=SimpleNamespace(submission_proxy=True)),
+            patch.object(tui, "create_submission", return_value={"id": "proxy-id", "prejudgingScriptOutput": output}),
+            patch.object(tui, "load_submission", return_value={"id": "proxy-id", "state": "success"}),
+        ):
+            app = tui.NitroTUI()
+            async with app.run_test(size=(60, 20)) as pilot:
+                await pilot.pause(.2)
+                await pilot.press("s")
+                await pilot.pause()
+                app.screen.query_one("#submit-output", Input).value = "result.bin"
+                app.screen.query_one("#submit-source", Input).value = "solution.py"
+                await pilot.press("enter", "enter", "enter")
+                await pilot.pause(.2)
+                self.assertIsInstance(app.screen, tui.SubmissionOutputScreen)
+                panel = app.screen.query_one("#submission-output-dialog")
+                self.assertEqual(str(panel.query_one("#prejudging-output", Static).content), output)
+                await pilot.press("pagedown")
+                await pilot.pause(.2)
+                self.assertGreater(panel.scroll_y, 0)
+                await pilot.press("escape")
 
     async def test_known_cloud_only_task_refuses_direct_submit(self) -> None:
         self.cache_selection()

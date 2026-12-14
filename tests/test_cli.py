@@ -143,6 +143,19 @@ class CredentialCommandTests(unittest.TestCase):
         self.assertEqual(result, (1, "", ""))
         login.assert_called_once_with("alice", "secret phrase")
 
+    def test_notebook_login_uses_same_stdin_password_once(self) -> None:
+        notebook = "https://notebook.example"
+        with (
+            patch.object(cli.sys, "stdin", io.StringIO("fixture phrase\nignored\n")),
+            patch.object(cli, "cmd_login", return_value=1) as login,
+        ):
+            result = invoke(cli.main, [
+                "--api-url", "https://proxy.example", "--submission-proxy",
+                "login", "--username", "alice", "--password-stdin", "--jupyter-url", notebook,
+            ])
+        self.assertEqual(result, (1, "", ""))
+        login.assert_called_once_with("alice", "fixture phrase", jupyter_url=notebook)
+
     def test_password_stdin_rejects_empty_and_interactive_input(self) -> None:
         with patch.object(cli.sys, "stdin", io.StringIO("secret\n")), patch.object(
             cli, "cmd_login"
@@ -179,6 +192,7 @@ class CredentialCommandTests(unittest.TestCase):
             root = Path(directory)
             state.configure_state_dir(str(root))
             state.save_state({"access_token": "secret"})
+            (root / "cloud-session.json").write_text("fixture", encoding="utf-8")
             state.save_context({"contest": {"org": "o", "comp": "c"}})
             (root / "history").write_text("kept", encoding="utf-8")
             (root / "play-manager").mkdir()
@@ -193,6 +207,7 @@ class CredentialCommandTests(unittest.TestCase):
             self.assertEqual(second[0], 0)
             self.assertIn("Already logged out", second[1])
             self.assertFalse((root / "state.json").exists())
+            self.assertFalse((root / "cloud-session.json").exists())
             self.assertTrue((root / "context.json").exists())
             self.assertEqual((root / "history").read_text(encoding="utf-8"), "kept")
             self.assertTrue((root / "play-manager" / "manager.json").exists())

@@ -6,6 +6,7 @@ import base64
 from dataclasses import dataclass
 import getpass
 import hashlib
+import ipaddress
 import json
 import time
 import urllib.error as urllib_error
@@ -49,9 +50,26 @@ class _NoRedirectHandler(urllib_request.HTTPRedirectHandler):
 
 
 _NO_REDIRECT_OPENER = urllib_request.build_opener(_NoRedirectHandler())
+_LOOPBACK_OPENER = urllib_request.build_opener(
+    urllib_request.ProxyHandler({}), _NoRedirectHandler()
+)
+
+
+def is_loopback_host(hostname: str | None) -> bool:
+    if hostname == "localhost":
+        return True
+    if hostname is None:
+        return False
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
 
 
 def _open_once(req: urllib_request.Request, timeout: int) -> Any:
+    # Plaintext credentials for local Play must not pass through HTTP_PROXY.
+    if req.type == "http" and is_loopback_host(urllib.parse.urlsplit(req.full_url).hostname):
+        return _LOOPBACK_OPENER.open(req, timeout=timeout)
     return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
 
 
@@ -96,6 +114,7 @@ def allows_public_fallback(status: int) -> bool:
 
 
 def header_value(headers: dict[str, str], name: str) -> str | None:
+    name = name.casefold()
     return next(
         (value for key, value in headers.items() if key.casefold() == name), None
     )
@@ -244,6 +263,8 @@ def request(
     timeout: int = 30,
     base_url: str = BASE_URL,
     output: Any = None,
+    follow_redirects: bool = True,
+    response_cookies: list[str] | None = None,
 ) -> tuple[int, bytes, dict[str, str]]:
     url = f"{base_url.rstrip('/')}{path}"
     if params:
@@ -278,31 +299,44 @@ def request(
         try:
             with _open_once(req, timeout) as resp:
                 status = resp.status
-                response_headers = dict(resp.headers.items())
+                raw_headers = resp.headers
+                response_headers = dict(raw_headers.items())
                 from .transfers import receive
                 body = receive(resp, status, response_headers, output)
         except urllib_error.HTTPError as exc:
             try:
-                body = exc.read(65536)
+                with exc:
+                    body = exc.read(65536)
             except Exception:
                 body = b""
             status = exc.code
-            response_headers = (
-                dict(exc.headers.items()) if exc.headers is not None else {}
-            )
+            raw_headers = exc.headers
+            response_headers = dict(raw_headers.items()) if raw_headers is not None else {}
         except RedirectError:
             raise
         except Exception as exc:
             return 0, str(exc).encode("utf-8", errors="replace"), {}
 
         location = header_value(response_headers, "location")
-        if status not in REDIRECT_CODES or not location:
+        if status in REDIRECT_CODES and hasattr(raw_headers, "get_all"):
+            if len(raw_headers.get_all("Location", ())) > 1:
+                raise RedirectError("Refused an ambiguous redirect location.")
+        if not follow_redirects or status not in REDIRECT_CODES or not location:
             if status == 401 and (
                 req.has_header("Authorization") or req.has_header("Cookie")
             ):
                 raise AuthenticationRequired(
                     "Authentication required; sign in again and retry."
                 )
+            if response_cookies is not None and raw_headers is not None:
+                if hasattr(raw_headers, "get_all"):
+                    response_cookies.extend(raw_headers.get_all("Set-Cookie", ()))
+                else:
+                    response_cookies.extend(
+                        value
+                        for key, value in raw_headers.items()
+                        if key.casefold() == "set-cookie"
+                    )
             return status, body, response_headers
         if redirect_count == MAX_REDIRECTS:
             raise RedirectError(
@@ -505,6 +539,9 @@ def save_token_state(
     state = normalize_tokens(tokens, username)
     state["api_base_url"] = scope
     state["timestamp"] = time.time()
+    from .cloud import clear_session_for_other_account
+
+    clear_session_for_other_account(state["username"], state["access_token"])
     save_state(state)
     if scope != config.DEFAULT_API_BASE_URL:
         return
@@ -523,6 +560,16 @@ def save_token_state(
 
 def _response_username(headers: dict[str, str]) -> str | None:
     return header_value(headers, "x-username") or header_value(headers, "x-set-username")
+
+
+def _auth_form_headers() -> dict[str, str]:
+    from .cloud import relay_origin
+
+    headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    origin = relay_origin(config.runtime().api_base_url)
+    if origin is not None:
+        headers["Origin"] = origin
+    return headers
 
 
 def refresh_saved_tokens(state: dict[str, Any]) -> dict[str, Any] | None:
@@ -545,7 +592,7 @@ def refresh_saved_tokens(state: dict[str, Any]) -> dict[str, Any] | None:
             path="/auth/refreshToken",
             method="POST",
             data=form_data,
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            headers=_auth_form_headers(),
             timeout=20,
         )
     except RedirectError:
@@ -617,7 +664,7 @@ def do_login(username: str, password: str) -> dict[str, Any]:
         path="/auth/login",
         method="POST",
         data=form_data,
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        headers=_auth_form_headers(),
         timeout=20,
     )
 
@@ -658,7 +705,26 @@ def do_login(username: str, password: str) -> dict[str, Any]:
     )
     return result
 
-def cmd_login(username: str | None, password: str | None) -> int:
+def cmd_login(
+    username: str | None, password: str | None, *, jupyter_url: str | None = None
+) -> int:
+    from . import cloud
+
+    pair = None
+    if jupyter_url is not None:
+        runtime = config.runtime()
+        if not runtime.submission_proxy or runtime.api_source == "default":
+            print(
+                "Login failed: --jupyter-url requires an explicit submission proxy. "
+                "Set PROXY_URL or pass --api-url PROXY --submission-proxy."
+            )
+            return 1
+        try:
+            pair = cloud.validate_pair(jupyter_url, runtime.api_base_url)
+        except cloud.CloudSessionRequired as exc:
+            print(f"Login failed: {exc}")
+            return 1
+
     if not username:
         username = input("Username: ").strip()
         if not username:
@@ -678,8 +744,24 @@ def cmd_login(username: str | None, password: str | None) -> int:
         return 1
 
     if result["success"] and result.get("tokens"):
-        save_token_state(result["tokens"], result.get("username"))
-        state = load_state() or {}
+        tokens = result["tokens"]
+        canonical_username = result.get("username")
+        try:
+            if pair is not None:
+                cloud.sign_in(
+                    pair,
+                    canonical_username or username,
+                    password,
+                    _token_value(tokens, "access_token", "accessToken"),
+                )
+            save_token_state(tokens, canonical_username)
+            state = load_state() or {}
+        except (cloud.CloudSessionRequired, CredentialsError) as exc:
+            print(f"Login failed: {exc}")
+            return 1
+        except OSError:
+            print("Login failed: Could not write saved Judge credentials.")
+            return 1
         print(f"Login OK | user={state.get('username')} | role={state.get('role')}")
         return 0
 

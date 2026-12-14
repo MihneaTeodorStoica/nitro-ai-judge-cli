@@ -535,6 +535,9 @@ class CompletionTests(unittest.TestCase):
         self.assertNotIn("--mode", values)
         self.assertEqual(completion.candidates(["login", "--username", ""], context), [])
         self.assertIn("--password-stdin", completion.candidates(["login", ""], context))
+        self.assertIn("--jupyter-url", completion.candidates(["login", ""], context))
+        after_url = completion.candidates(["login", "--jupyter-url", "https://notebook.example", ""], context)
+        self.assertNotIn("--jupyter-url", after_url)
         self.assertEqual(completion.candidates(["lo"], context), ["login", "logout"])
         self.assertEqual(completion.candidates(["--v"], context), ["--version"])
         self.assertNotIn(

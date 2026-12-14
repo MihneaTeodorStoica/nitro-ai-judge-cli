@@ -481,6 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     login = sub.add_parser("login", help="Login to Nitro Judge")
     login.add_argument("--username")
+    login.add_argument("--jupyter-url", help="Sign in separately to this Contestant Cloud notebook base URL")
     login.add_argument(
         "--password-stdin",
         action="store_true",
@@ -835,27 +836,16 @@ def main(argv: list[str] | None = None) -> int:
             if not password:
                 print("Error: --password-stdin received an empty password.", file=sys.stderr)
                 return 2
-        result = cmd_login(args.username, password)
-        if result == 0:
-            from .play_manager_lifecycle import (
-                load_manager_config,
-                sync_manager_credentials,
-            )
-
-            if load_manager_config() is not None:
-                try:
-                    sync_manager_credentials(required=False)
-                except Exception as exc:
-                    print(
-                        f"warning: Play manager login synchronization failed ({exc}); "
-                        "run `naij play manager sync-credentials`",
-                        file=sys.stderr,
-                    )
-        return result
+        if args.jupyter_url is not None:
+            return cmd_login(args.username, password, jupyter_url=args.jupyter_url)
+        return cmd_login(args.username, password)
     if args.cmd == "logout":
+        from .cloud import clear_session
+
         try:
+            clear_session()
             removed = clear_credentials()
-        except CredentialsError as exc:
+        except (CredentialsError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
         print("Logged out." if removed else "Already logged out.")

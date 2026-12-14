@@ -16,6 +16,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import __version__
+from .api import normalized_api_base
+from .config import DEFAULT_API_BASE_URL
 from .play_manager_client import ManagerClient, ManagerConnectionError
 from .play_protocol import (
     API_VERSION,
@@ -550,13 +552,14 @@ def purge_manager_state(*, force: bool = False) -> None:
 
 
 def normalized_credentials(value: dict[str, Any]) -> dict[str, Any]:
+    scope = value.get("api_base_url", DEFAULT_API_BASE_URL)
     return {
         "access_token": str(value.get("access_token") or value.get("accessToken") or ""),
         "refresh_token": str(value.get("refresh_token") or value.get("refreshToken") or ""),
         "access_token_exp": value.get("access_token_exp"),
         "refresh_token_exp": value.get("refresh_token_exp"),
         "username": str(value.get("username") or ""),
-        "api_base_url": "https://judge.nitro-ai.org/api",
+        "api_base_url": normalized_api_base(scope) if isinstance(scope, str) else None,
     }
 
 
@@ -567,7 +570,7 @@ def sync_manager_credentials(*, required: bool = True) -> bool:
             raise RuntimeError("Login synchronization required; run `naij login`")
         return False
     credentials = normalized_credentials(saved)
-    if not credentials["access_token"] or not credentials["refresh_token"]:
+    if not all(credentials[field] for field in ("api_base_url", "access_token", "refresh_token")):
         if required:
             raise RuntimeError("Login synchronization required; run `naij login`")
         return False

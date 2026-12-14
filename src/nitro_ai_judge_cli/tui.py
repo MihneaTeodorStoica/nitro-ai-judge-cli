@@ -67,7 +67,10 @@ from .state import (
     set_task,
     update_cache,
 )
+from .cloud import CloudSessionRequired
 from .submissions import (
+    ProxySubmissionError,
+    SubmissionPathError,
     _submission_id,
     cache_submission_query,
     cached_owned_submissions,
@@ -82,6 +85,7 @@ from .submissions import (
     submission_pending,
     submission_score,
     update_cached_submission_final,
+    validate_submission_paths,
 )
 from .ui import format_datetime_ms
 from .tui_paths import PathFormScroll, PathInput, expand_path
@@ -682,9 +686,15 @@ class SubmitRequest:
 
 
 class SubmitScreen(ModalScreen[SubmitRequest | None]):
-    def __init__(self, *, source_required: bool = False) -> None:
+    def __init__(
+        self, *, source_required: bool = False, draft: SubmitRequest | None = None,
+        notice: str = "", invalid_field: str = "output",
+    ) -> None:
         super().__init__()
         self.source_required = source_required
+        self.draft = draft
+        self.notice = notice
+        self.invalid_field = invalid_field
 
     BINDINGS = [
         Binding("escape", "cancel", "Cancel"),
@@ -695,18 +705,25 @@ class SubmitScreen(ModalScreen[SubmitRequest | None]):
     ]
 
     def compose(self) -> ComposeResult:
+        draft = self.draft
         with PathFormScroll(id="submit-dialog"):
             yield Label("Create submission", classes="dialog-title")
             with Horizontal(classes="form-row"):
                 yield Label("Output file")
-                yield PathInput(placeholder="submission.csv", id="submit-output").with_suggestions()
+                yield PathInput(
+                    value=draft.output_path if draft else None,
+                    placeholder="submission.csv", id="submit-output",
+                ).with_suggestions()
             with Horizontal(classes="form-row"):
                 yield Label("Source file" if self.source_required else "Source (optional)")
-                yield PathInput(placeholder="solution.py", id="submit-source").with_suggestions()
+                yield PathInput(
+                    value=draft.source_path if draft else None,
+                    placeholder="solution.py", id="submit-source",
+                ).with_suggestions()
             with Horizontal(classes="form-row"):
                 yield Label("Note (optional)")
-                yield Input(id="submit-note")
-            yield Static("", id="submit-error", classes="form-error", markup=False)
+                yield Input(value=draft.note if draft else None, id="submit-note")
+            yield Static(self.notice, id="submit-error", classes="form-error", markup=False)
             with Horizontal(classes="dialog-actions"):
                 yield Button("Cancel", id="submit-cancel")
                 yield Button("Submit", id="submit-confirm", variant="success")
@@ -717,7 +734,9 @@ class SubmitScreen(ModalScreen[SubmitRequest | None]):
             )
 
     def on_mount(self) -> None:
-        self.query_one("#submit-output", Input).focus()
+        self.query_one(f"#submit-{self.invalid_field}", Input).focus()
+        if self.notice:
+            self.call_after_refresh(self.query_one("#submit-error").scroll_visible, animate=False)
 
     def action_focus_next(self) -> None:
         self.focus_next()
@@ -736,24 +755,19 @@ class SubmitScreen(ModalScreen[SubmitRequest | None]):
 
     def submit(self) -> None:
         output = self.query_one("#submit-output", Input).value
-        if not output:
-            self.query_one("#submit-error", Static).update(
-                "[!] Enter an output file."
-            )
+        source = self.query_one("#submit-source", Input).value or None
+        try:
+            validate_submission_paths(output, source, proxy=self.source_required)
+        except SubmissionPathError as exc:
+            error = self.query_one("#submit-error", Static)
+            error.update(f"[!] {exc}")
+            self.query_one(f"#submit-{exc.field}", Input).focus()
+            self.call_after_refresh(error.scroll_visible, animate=False)
             return
-        source = self.query_one("#submit-source", Input).value
-        if self.source_required and not source:
-            self.query_one("#submit-error", Static).update(
-                "[!] Enter a source file for submission proxy mode."
-            )
-            return
-        self.dismiss(
-            SubmitRequest(
-                expand_path(output),
-                expand_path(source) if source else None,
-                self.query_one("#submit-note", Input).value,
-            )
-        )
+        if not self.source_required:
+            output = expand_path(output)
+            source = expand_path(source) if source else None
+        self.dismiss(SubmitRequest(output, source, self.query_one("#submit-note", Input).value))
 
     @on(Button.Pressed, "#submit-confirm")
     def submit_clicked(self) -> None:
@@ -764,6 +778,31 @@ class SubmitScreen(ModalScreen[SubmitRequest | None]):
         self.action_cancel()
 
     def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class SubmissionOutputScreen(ModalScreen[None]):
+    BINDINGS = [Binding("escape", "close", "Close")]
+
+    def __init__(self, title: str, message: str, output: str) -> None:
+        super().__init__()
+        self.title_text = title
+        self.message = message
+        self.output = output
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="submission-output-dialog"):
+            yield Label(self.title_text, classes="dialog-title", markup=False)
+            if self.message:
+                yield Static(self.message, markup=False)
+            if self.output:
+                yield Static(self.output, id="prejudging-output", markup=False)
+            yield Static("Esc close", classes="dialog-hint")
+
+    def on_mount(self) -> None:
+        self.query_one("#submission-output-dialog", VerticalScroll).focus()
+
+    def action_close(self) -> None:
         self.dismiss(None)
 
 
@@ -1165,7 +1204,7 @@ class NitroTUI(App[int]):
     }
 
     #login-dialog, #confirm-dialog, #help-dialog, #submit-dialog,
-    #download-dialog, #play-dialog {
+    #download-dialog, #play-dialog, #submission-output-dialog {
         width: 66;
         max-width: 92%;
         height: auto;
@@ -3126,21 +3165,46 @@ class NitroTUI(App[int]):
                 "error",
             )
             return
-        request = await self.push_screen_wait(SubmitScreen(source_required=proxy))
-        if not request or not self._submission_task_is_current(scope):
+        request = None
+        notice = ""
+        invalid_field = "output"
+        while self._submission_task_is_current(scope):
+            request = await self.push_screen_wait(SubmitScreen(
+                source_required=proxy, draft=request, notice=notice, invalid_field=invalid_field,
+            ))
+            if not request or not self._submission_task_is_current(scope):
+                return
+            self.set_status("Uploading submission…")
+            try:
+                result = await self.session.call(
+                    create_submission,
+                    scope.org,
+                    scope.comp,
+                    scope.task_id,
+                    request.output_path,
+                    request.source_path,
+                    request.note,
+                    expand_legacy_paths=proxy,
+                    retry_auth_redirect=False,
+                )
+            except (CloudSessionRequired, SubmissionPathError) as exc:
+                notice = f"[!] {exc}"
+                invalid_field = exc.field if isinstance(exc, SubmissionPathError) else "output"
+                self.set_status("Review the submission form before retrying.", "error")
+            except Exception as exc:
+                if self._submission_task_is_current(scope):
+                    self._network_error("Submission failed", exc)
+                    if isinstance(exc, ProxySubmissionError):
+                        message = str(exc)
+                        if exc.output or "\n" in message or len(message) > self.size.width - 20:
+                            self.push_screen(SubmissionOutputScreen("Submission refused", message, exc.output))
+                return
+            else:
+                break
+        else:
             return
-        self.set_status("Uploading submission…")
+
         try:
-            result = await self.session.call(
-                create_submission,
-                scope.org,
-                scope.comp,
-                scope.task_id,
-                request.output_path,
-                request.source_path,
-                request.note,
-                retry_auth_redirect=False,
-            )
             submission_id = _submission_id(result)
             if not submission_id:
                 raise RuntimeError("Submission response did not contain an ID")
@@ -3164,7 +3228,12 @@ class NitroTUI(App[int]):
             self._show_active_view()
             self._apply_layout(self.size.width, self.size.height)
             self._focus_active()
-            self.set_status(f"Submission {submission_id} queued.", "success")
+            message = result.get("message", "") if proxy else ""
+            self.set_status(f"Submission {submission_id} queued." + (f" {message}" if message else ""), "success")
+            if proxy:
+                script_output = result.get("prejudgingScriptOutput", "")
+                if script_output or "\n" in message or len(message) > self.size.width - 30:
+                    self.push_screen(SubmissionOutputScreen("Submission receipt", message, script_output))
         except Exception as exc:
             if self._submission_task_is_current(scope):
                 self._network_error("Submission failed", exc)
