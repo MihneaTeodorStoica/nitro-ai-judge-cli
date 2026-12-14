@@ -35,6 +35,25 @@ async def wait_for_ui(condition) -> None:
     await asyncio.wait_for(ready(), timeout=5)
 
 
+async def click_rendered(pilot, widget) -> None:
+    def target():
+        region = widget.region
+        if not region.width or not region.height:
+            return None
+        point = region.offset + (region.width // 2, region.height // 2)
+        hit = next(iter(widget.screen.get_widgets_at(*point)), None)
+        if hit and widget in hit[0].ancestors_with_self:
+            return point
+        return None
+
+    await wait_for_ui(target)
+    point = target()
+    assert point is not None
+    # The hit can be a child label; assert the resulting action, not Pilot's
+    # exact-widget return value.
+    await pilot.click(offset=point)
+
+
 AUTH_STATE = {
     "access_token": "token",
     "refresh_token": "refresh",
@@ -686,7 +705,7 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause()
                 contests = app.query_one("#contest-list", ListView)
                 first_contest_item = contests.children[0]
-                self.assertTrue(await pilot.click(first_contest_item))
+                await click_rendered(pilot, first_contest_item)
                 await wait_for_ui(lambda: str(status.content).endswith(f"{len(TASKS)} tasks"))
                 await pilot.pause()
                 tasks = app.query_one("#task-list", ListView)
@@ -695,7 +714,7 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(app.query_one("#task-pane").display)
                 self.assertEqual(app.current_contest, CONTEST)
                 self.assertEqual(app.active_pane, "tasks")
-                self.assertTrue(await pilot.click(tasks.children[1]))
+                await click_rendered(pilot, tasks.children[1])
                 await wait_for_ui(lambda: app.current_task and app.current_task["id"] == "backend-9")
 
                 for tab_id, number, view_id in (
@@ -704,7 +723,7 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                     ("tab-play", 4, "view-play"),
                     ("tab-overview", 1, "view-overview"),
                 ):
-                    self.assertTrue(await pilot.click(f"#{tab_id}"))
+                    await click_rendered(pilot, app.query_one(f"#{tab_id}"))
                     await wait_for_ui(lambda: app.active_view == number)
                     self.assertEqual(
                         app.query_one("#task-views", ContentSwitcher).current,
@@ -938,13 +957,10 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.visible_submissions[0]["id"], "mine")
                 app.set_focus(app.query_one("#task-list", ListView), scroll_visible=False)
                 await wait_for_ui(lambda: app.active_pane == "tasks")
-                self.assertTrue(await pilot.click(rows.children[0]))
-                await pilot.pause()
-                self.assertEqual(state.selected_submission(), "mine")
-                self.assertEqual(app.active_pane, "right")
-                self.assertTrue(await pilot.click("#new-submission"))
-                await pilot.pause()
-                self.assertIsInstance(app.screen, tui.SubmitScreen)
+                await click_rendered(pilot, rows.children[0])
+                await wait_for_ui(lambda: state.selected_submission() == "mine" and app.active_pane == "right")
+                await click_rendered(pilot, app.query_one("#new-submission"))
+                await wait_for_ui(lambda: isinstance(app.screen, tui.SubmitScreen))
                 await pilot.press("escape")
 
         self.assertEqual(authors, ["tester", "tester"])
