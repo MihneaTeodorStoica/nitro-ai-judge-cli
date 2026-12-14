@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 import sys
 import threading
@@ -26,6 +27,99 @@ class TUIPilotAdditionsTests(unittest.IsolatedAsyncioTestCase):
     tearDown = _tui_tests.TUIPilotTests.tearDown
     auth_patches = _tui_tests.TUIPilotTests.auth_patches
     cache_selection = _tui_tests.TUIPilotTests.cache_selection
+
+    async def test_welcome_is_dismissible_and_only_shown_once(self) -> None:
+        marker = self.root / "state" / "welcome-seen"
+        finish_auth = asyncio.Event()
+
+        async def restore(_session, saved):
+            await finish_auth.wait()
+            return saved
+
+        with (
+            self.auth_patches(),
+            patch.dict(os.environ, {"NAIJ_NO_GREETING": "0"}),
+            patch.object(tui.TUIAuthSession, "restore", restore),
+        ):
+            app = tui.NitroTUI(show_welcome=True)
+            async with app.run_test(size=(60, 20), notifications=True) as pilot:
+                await _tui_tests.wait_for_ui(marker.is_file)
+                self.assertIsNone(app.session.state)
+                finish_auth.set()
+                toast = app.screen.query_one("Toast")
+                message = toast.render().plain
+                self.assertIn("Welcome to NAIJ. Star the project on GitHub if you find it useful.", message)
+                repo = "https://github.com/MihneaTeodorStoica/nitro-ai-judge-cli"
+                self.assertIn(repo, message.splitlines())
+                self.assertIn(repo + "/issues", message.splitlines())
+                self.assertIn(toast.region, app.screen.size.region)
+                self.assertEqual(app.focused.id, "contest-list")
+                if os.name != "nt":
+                    self.assertEqual(marker.stat().st_mode & 0o777, 0o600)
+                await _tui_tests.click_rendered(pilot, toast)
+                await _tui_tests.wait_for_ui(lambda: not app.screen.query("Toast"))
+                self.assertEqual(app.focused.id, "contest-list")
+
+            app = tui.NitroTUI(show_welcome=True)
+            async with app.run_test(size=(60, 20), notifications=True) as pilot:
+                await _tui_tests.wait_for_ui(lambda: app.session.state is not None)
+                await pilot.pause()
+                self.assertFalse(app.screen.query("Toast"))
+
+    async def test_welcome_waits_until_login_is_dismissed(self) -> None:
+        marker = self.root / "state" / "welcome-seen"
+        with (
+            self.auth_patches(),
+            patch.dict(os.environ, {"NAIJ_NO_GREETING": "0"}),
+            patch.object(tui, "load_state", return_value=None),
+        ):
+            app = tui.NitroTUI(show_welcome=True)
+            async with app.run_test(size=(60, 20), notifications=True) as pilot:
+                await _tui_tests.wait_for_ui(
+                    lambda: isinstance(app.screen, tui.LoginScreen)
+                    and getattr(app.focused, "id", None) == "login-username"
+                )
+                self.assertFalse(marker.exists())
+                self.assertFalse(app.screen.query("Toast"))
+                await pilot.press("escape")
+                await _tui_tests.wait_for_ui(marker.is_file)
+                self.assertTrue(app.screen.query("Toast"))
+
+    async def test_welcome_opt_out_and_noninteractive_do_not_look_up_the_marker(self) -> None:
+        with self.auth_patches(), patch.object(tui, "resolve_state_paths") as resolve:
+            for interactive, value in ((False, "0"), (True, "1")):
+                with self.subTest(interactive=interactive), patch.dict(os.environ, {"NAIJ_NO_GREETING": value}):
+                    app = tui.NitroTUI(show_welcome=interactive)
+                    async with app.run_test(notifications=True) as pilot:
+                        await _tui_tests.wait_for_ui(lambda: app.session.state is not None)
+                        await pilot.pause()
+                        self.assertFalse(app.screen.query("Toast"))
+        resolve.assert_not_called()
+        self.assertFalse((self.root / "state" / "welcome-seen").exists())
+
+    async def test_welcome_skips_unwritable_state(self) -> None:
+        unusable_root = self.root / "not-a-directory"
+        unusable_root.touch()
+        with (
+            self.auth_patches(),
+            patch.dict(os.environ, {"NAIJ_NO_GREETING": "0"}),
+            patch.object(tui, "resolve_state_paths", return_value=SimpleNamespace(root=str(unusable_root))) as resolve,
+        ):
+            app = tui.NitroTUI(show_welcome=True)
+            async with app.run_test(notifications=True) as pilot:
+                await _tui_tests.wait_for_ui(lambda: resolve.called)
+                await pilot.pause()
+                self.assertFalse(app.screen.query("Toast"))
+
+    async def test_welcome_does_not_start_on_resize(self) -> None:
+        with self.auth_patches(), patch.dict(os.environ, {"NAIJ_NO_GREETING": "0"}):
+            app = tui.NitroTUI(show_welcome=True)
+            async with app.run_test(size=(55, 19), notifications=True) as pilot:
+                await _tui_tests.wait_for_ui(lambda: app.session.state is not None)
+                await pilot.pause()
+                await pilot.resize_terminal(60, 20)
+                self.assertFalse(app.screen.query("Toast"))
+                self.assertFalse((self.root / "state" / "welcome-seen").exists())
 
     async def test_proxy_submission_requires_source_before_calling_api(self) -> None:
         self.cache_selection()

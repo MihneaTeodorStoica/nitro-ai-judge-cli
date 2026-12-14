@@ -90,6 +90,9 @@ remain visible. From 60 through 99 columns, only the active pane is shown and
 Tab/Shift-Tab cycles contests, tasks, and task details. Below 60 columns or 20
 rows, Nitro AI Judge shows a resize message instead of compressing the interface.
 
+The first interactive run shows a dismissible welcome with the project and
+issue tracker URLs. Set `NAIJ_NO_GREETING=1` to skip it.
+
 The complete keymap is:
 
 - `j`/`k` or Up/Down: move

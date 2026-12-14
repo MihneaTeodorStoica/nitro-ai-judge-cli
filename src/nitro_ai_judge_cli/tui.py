@@ -11,6 +11,8 @@ import re
 import time
 from dataclasses import dataclass, field, replace
 import os
+from pathlib import Path
+import sys
 import threading
 from typing import Any, Callable, Iterable, TypeVar
 import webbrowser
@@ -24,7 +26,7 @@ from textual.containers import Horizontal, Vertical, VerticalGroup, VerticalScro
 from textual.content import Content, Span
 from textual.message import Message
 from textual.geometry import Region
-from textual.screen import ModalScreen
+from textual.screen import ModalScreen, Screen
 from textual.theme import Theme
 from textual.timer import Timer
 from textual.widget import Widget
@@ -80,6 +82,7 @@ from .state import (
     load_context,
     load_state,
     mutate_context,
+    resolve_state_paths,
     selected_contest,
     selected_task,
     set_contest,
@@ -115,6 +118,12 @@ _PLAY_BEARER = re.compile(r"(?i)\bbearer[ \t]+[^\s,;]+")
 SUBMISSION_POLL_INTERVAL = 3.0
 TUI_CONTEST_PAGE_SIZE = 100
 ACCENT = "#E57C5D"
+_REPOSITORY_URL = "https://github.com/MihneaTeodorStoica/nitro-ai-judge-cli"
+_WELCOME_MESSAGE = (
+    "Welcome to NAIJ. Star the project on GitHub if you find it useful.\n"
+    f"{_REPOSITORY_URL}\n{_REPOSITORY_URL}/issues\n"
+    "Click to dismiss."
+)
 
 NAIJ_THEME = Theme(
     name="naij",
@@ -1534,8 +1543,11 @@ class NitroTUI(App[int]):
     }
     """
 
-    def __init__(self, manager_client: ManagerClient | None = None) -> None:
+    def __init__(
+        self, manager_client: ManagerClient | None = None, *, show_welcome: bool = False
+    ) -> None:
         super().__init__()
+        self._welcome_pending = show_welcome and os.environ.get("NAIJ_NO_GREETING") != "1"
         self.register_theme(NAIJ_THEME)
         self.register_theme(MONO_THEME)
         self.theme = "naij-mono" if os.environ.get("NO_COLOR") is not None else "naij"
@@ -1678,6 +1690,46 @@ class NitroTUI(App[int]):
         self._apply_layout(self.size.width, self.size.height)
         self._focus_active()
         self.authenticate()
+
+    def _offer_welcome(self) -> None:
+        if (
+            not self._welcome_pending
+            or not self.is_running
+            or self._login_open
+            or self.layout_mode == "too-small"
+            or isinstance(self.screen, ModalScreen)
+        ):
+            return
+        self._welcome_pending = False
+        try:
+            root = Path(resolve_state_paths().root)
+            marker = root / "welcome-seen"
+            if marker.exists():
+                return
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not os.access(root, os.W_OK):
+                return
+        except OSError:
+            return
+
+        # The toast mounts asynchronously, so wait for its layout rather than
+        # assuming that the first refresh after notify has painted it.
+        self.screen.screen_layout_refresh_signal.subscribe(
+            self, lambda screen: self._remember_welcome(screen, marker)
+        )
+        self.notify(_WELCOME_MESSAGE, timeout=20, markup=False)
+
+    def _remember_welcome(self, screen: Screen, marker: Path) -> None:
+        if not screen.is_active or not any(
+            toast.region and toast.render().plain == _WELCOME_MESSAGE
+            for toast in screen.query("Toast")
+        ):
+            return
+        screen.screen_layout_refresh_signal.unsubscribe(self)
+        try:
+            os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except OSError:
+            pass
 
     def on_resize(self, event: events.Resize) -> None:
         self._apply_layout(event.size.width, event.size.height)
@@ -2220,6 +2272,7 @@ class NitroTUI(App[int]):
             if not state:
                 self.require_login("Sign in to load live contest data.")
                 return
+            self._offer_welcome()
             await self._adopt_submission_owner(get_username(state))
             if account != self.session.account_generation:
                 return
@@ -2262,6 +2315,7 @@ class NitroTUI(App[int]):
             self.set_status(f"Could not sign in: {exc} Cached data remains available.", "error")
         finally:
             self._login_open = False
+            self._offer_welcome()
 
     def _network_error(self, context: str, exc: BaseException) -> None:
         if isinstance(exc, LoginRequired) or _auth_failure(exc):
@@ -4072,5 +4126,6 @@ def run_tui() -> int:
     except Exception as exc:
         print(f"Play manager migration failed: {exc}")
         return 1
-    result = NitroTUI().run(mouse=True)
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    result = NitroTUI(show_welcome=interactive).run(mouse=True)
     return int(result or 0)
