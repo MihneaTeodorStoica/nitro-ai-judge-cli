@@ -2179,12 +2179,6 @@ class NitroTUI(App[int]):
         self._refresh_context_bindings()
         self._update_final_button()
         tabs = self.query_one("#view-nav", Tabs)
-        tabs.active = (
-            "tab-overview",
-            "tab-data",
-            "tab-submissions",
-            "tab-play",
-        )[self.active_view - 1]
         count = (
             f" · {len(self.visible_submissions)}/{self._owned_submission_count}"
             if self.active_view == 3
@@ -2194,9 +2188,10 @@ class NitroTUI(App[int]):
 
     @on(Tabs.TabActivated, "#view-nav")
     def view_tab_activated(self, event: Tabs.TabActivated) -> None:
-        # A programmatic tab update can leave this event queued until after
-        # Textual has removed the final screen during shutdown.
         if not self.is_running or not self.screen_stack or not self.query("#main"):
+            return
+        # Ignore a queued activation if a newer selection has superseded it.
+        if event.tab.id != event.tabs.active:
             return
         number = {
             "tab-overview": 1,
@@ -2210,10 +2205,13 @@ class NitroTUI(App[int]):
     def _show_active_view(self) -> None:
         if not self.query("#task-views"):
             return
-        ids = ("view-overview", "view-data", "view-submissions", "view-play")
-        self.query_one("#task-views", ContentSwitcher).current = ids[
-            self.active_view - 1
-        ]
+        view = ("overview", "data", "submissions", "play")[self.active_view - 1]
+        self.query_one("#task-views", ContentSwitcher).current = f"view-{view}"
+        # Only a view transition should write the selected tab. Changing a
+        # badge during a background refresh must not override a queued click.
+        tabs = self.query_one("#view-nav", Tabs)
+        with tabs.prevent(Tabs.TabActivated):
+            tabs.active = f"tab-{view}"
         self._render_view_nav()
         if self.active_view != 3:
             self._stop_submission_reads()

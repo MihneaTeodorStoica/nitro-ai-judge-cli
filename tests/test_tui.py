@@ -738,6 +738,20 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                     "tab-overview",
                 )
 
+    async def test_view_refresh_preserves_queued_tab_activation(self) -> None:
+        self.cache_selection()
+        with self.auth_patches(tasks=TASKS):
+            app = tui.NitroTUI(manager_client=FakeManager())
+            async with app.run_test(size=(120, 30)):
+                await wait_for_ui(lambda: app.session.state is not None)
+                tabs = app.query_one("#view-nav", Tabs)
+                # Textual changes `active` before it delivers TabActivated.
+                tabs.active = "tab-data"
+                app._render_view_nav()
+                await wait_for_ui(lambda: app.active_view == 2)
+                self.assertEqual(tabs.active, "tab-data")
+                self.assertEqual(app.query_one("#task-views", ContentSwitcher).current, "view-data")
+
     async def test_long_task_statement_scrolls_in_the_right_pane(self) -> None:
         long_task = {
             **TASKS[0],
