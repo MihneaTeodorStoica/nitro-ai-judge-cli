@@ -76,9 +76,33 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
                     expected,
                 )
 
-    async def test_access_denial_and_network_failure_never_try_another_image(self) -> None:
+    async def test_docker_hub_denial_tries_both_names_then_official_fallback(self) -> None:
         for message in (
+            "Error response from daemon: denied: requested access to the resource is denied",
             "pull access denied: repository does not exist or may require 'docker login'",
+        ):
+            with self.subTest(message=message):
+                async def pull_image(image: str, *_args) -> None:
+                    if image not in FALLBACK_IMAGES:
+                        raise WireError("operation_failed", message)
+
+                self.backend._pull_image = AsyncMock(side_effect=pull_image)
+                resolved = await self.backend._pull("raise", "raise-cup-1", "always", AsyncMock())
+                self.assertEqual(resolved, FALLBACK_IMAGES)
+                self.assertEqual(
+                    [call.args[0] for call in self.backend._pull_image.await_args_list],
+                    [
+                        "nitroai/raise_raise-cup-1_notebook:latest",
+                        "nitroai/raise-raise-cup-1-notebook:latest",
+                        FALLBACK_IMAGES[0],
+                        "nitroai/raise_raise-cup-1_judge-proxy:latest",
+                        "nitroai/raise-raise-cup-1-judge-proxy:latest",
+                        FALLBACK_IMAGES[1],
+                    ],
+                )
+
+    async def test_authentication_and_network_failure_never_try_another_image(self) -> None:
+        for message in (
             "manifest unknown: unauthorized",
             "Get https://registry-1.docker.io: dial tcp: i/o timeout",
         ):

@@ -31,11 +31,11 @@ WORKFLOW = Path(__file__).parents[1] / ".github/workflows/publish.yml"
 class ReleaseTests(unittest.TestCase):
     def test_3_2_0_versions_keep_protocol_compatibility(self) -> None:
         pyproject = Path(__file__).parents[1].joinpath("pyproject.toml").read_text()
-        self.assertIn('version = "3.2.0"', pyproject)
-        self.assertEqual(MANAGER_VERSION, "3.2.0")
+        self.assertIn('version = "3.2.1"', pyproject)
+        self.assertEqual(MANAGER_VERSION, "3.2.1")
         self.assertEqual(
             DEFAULT_MANAGER_IMAGE,
-            "ghcr.io/mihneateodorstoica/naij-play-manager:3.2.0",
+            "ghcr.io/mihneateodorstoica/naij-play-manager:3.2.1",
         )
         self.assertEqual(API_VERSION, 1)
         self.assertEqual(MINIMUM_CLI_VERSION, "3.0.0")

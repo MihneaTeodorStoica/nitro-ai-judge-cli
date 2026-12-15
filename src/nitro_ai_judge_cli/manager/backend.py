@@ -824,10 +824,14 @@ class DockerBackend:
                 await asyncio.gather(task, return_exceptions=True)
 
     @staticmethod
-    def _image_not_found(error: WireError) -> bool:
+    def _contest_image_unavailable(error: WireError) -> bool:
         details = "\n".join((error.message, *error.logs)).lower()
-        # A registry may hide private repositories behind the ambiguous
-        # "repository does not exist or may require 'docker login'" response.
+        # Docker Hub can report an unpublished contest repository as denied.
+        if any(marker in details for marker in (
+            "denied: requested access to the resource is denied",
+            "repository does not exist or may require 'docker login'",
+        )):
+            return True
         if any(
             marker in details
             for marker in ("denied", "unauthorized", "forbidden", "authentication required", "docker login")
@@ -874,7 +878,7 @@ class DockerBackend:
                 try:
                     await self._pull_image(image, message, progress)
                 except WireError as error:
-                    if not self._image_not_found(error):
+                    if not self._contest_image_unavailable(error):
                         raise
                 else:
                     resolved[index] = image
@@ -883,7 +887,7 @@ class DockerBackend:
                 fallback = FALLBACK_IMAGES[index]
                 await progress(
                     "pulling",
-                    f"No contest image is published; using official Nitro fallback {fallback}",
+                    f"Contest image unavailable; using official Nitro fallback {fallback}",
                 )
                 if policy == "always" or not await self._image_present(fallback):
                     message = f"Pulling fallback image {step}/{len(selected)}: {fallback}"
