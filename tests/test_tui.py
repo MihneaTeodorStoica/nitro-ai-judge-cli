@@ -509,7 +509,10 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 ]
                 self.assertEqual(labels, ["1. First Task\nFirst synopsis", "2. Second Task\nSecond synopsis"])
 
-                await pilot.press("j", "enter")
+                await wait_for_ui(lambda: app.focused is tasks and tasks.index == 0)
+                await pilot.press("j")
+                await wait_for_ui(lambda: tasks.index == 1)
+                await pilot.press("enter")
                 await wait_for_ui(lambda: app.current_task and app.current_task["id"] == "backend-9")
                 self.assertEqual(state.selected_task(), "backend-9")
                 self.assertEqual(app.active_pane, "right")

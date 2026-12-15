@@ -15,6 +15,7 @@ from nitro_ai_judge_cli import play
 from nitro_ai_judge_cli.manager.backend import (
     FALLBACK_IMAGES,
     V3_0_2_FALLBACK_IMAGES,
+    V3_2_0_FALLBACK_IMAGES,
 )
 from nitro_ai_judge_cli.play_protocol import (
     API_VERSION,
@@ -29,7 +30,7 @@ WORKFLOW = Path(__file__).parents[1] / ".github/workflows/publish.yml"
 
 
 class ReleaseTests(unittest.TestCase):
-    def test_3_2_0_versions_keep_protocol_compatibility(self) -> None:
+    def test_release_versions_keep_protocol_compatibility(self) -> None:
         pyproject = Path(__file__).parents[1].joinpath("pyproject.toml").read_text()
         self.assertIn('version = "3.2.1"', pyproject)
         self.assertEqual(MANAGER_VERSION, "3.2.1")
@@ -39,8 +40,15 @@ class ReleaseTests(unittest.TestCase):
         )
         self.assertEqual(API_VERSION, 1)
         self.assertEqual(MINIMUM_CLI_VERSION, "3.0.0")
+        for image, repository in zip(
+            FALLBACK_IMAGES, ("nitro-contestant-notebook", "nitro-submission-proxy"), strict=True
+        ):
+            self.assertRegex(
+                image,
+                rf"^ghcr\.io/mihneateodorstoica/{repository}@sha256:[0-9a-f]{{64}}$",
+            )
         self.assertEqual(
-            FALLBACK_IMAGES,
+            V3_2_0_FALLBACK_IMAGES,
             (
                 "nitroai/iaitc_iaitc-test_notebook@sha256:1ffad6c57a2863448108819a0fdbbd72ecd5ef89c5543707a751cd958417260f",
                 "nitroai/iaitc_iaitc-test_judge-proxy@sha256:92a95170cbd9d886d28a790496daabd86bf8e979f2d662fdf6968e5bfd36741a",

@@ -33,10 +33,10 @@ SHARED_NETWORK = "naij-play"
 JUPYTER_CONFIG_DIR = "/etc/naij-jupyter"
 JUPYTER_CONFIG_PATH = f"{JUPYTER_CONFIG_DIR}:/etc/jupyter"
 PULL_PROGRESS_INTERVAL = 1
-# Nitro's published test pair matches the c018575b contestant-jupyter-server template.
+# Runtime 1.1.0: the notebook and proxy share the same locked ML packages.
 FALLBACK_IMAGES = (
-    "nitroai/iaitc_iaitc-test_notebook@sha256:1ffad6c57a2863448108819a0fdbbd72ecd5ef89c5543707a751cd958417260f",
-    "nitroai/iaitc_iaitc-test_judge-proxy@sha256:92a95170cbd9d886d28a790496daabd86bf8e979f2d662fdf6968e5bfd36741a",
+    "ghcr.io/mihneateodorstoica/nitro-contestant-notebook@sha256:4005e2eb87436b69e85b5a5ea6e8751924cd65a124af46f847e2cc63b4f9b76d",
+    "ghcr.io/mihneateodorstoica/nitro-submission-proxy@sha256:841c524880f298ee92a18c8e508765127727b7302385552e0157e59dbf22ce51",
 )
 # These earlier pins are recognized only from saved environments.
 V3_0_2_FALLBACK_IMAGES = (
@@ -46,6 +46,10 @@ V3_0_2_FALLBACK_IMAGES = (
 V3_0_3_FALLBACK_IMAGES = (
     "ghcr.io/mihneateodorstoica/nitro-contestant-notebook@sha256:d683327e259d4f1fa9a40203295269b3009a18e8a6d0274e17685efd0e9e3ee0",
     "ghcr.io/mihneateodorstoica/nitro-submission-proxy@sha256:57fb32ae07fd6a231a317796508fa05b3d9902f1b2a2ee1be4937a5f85e39bea",
+)
+V3_2_0_FALLBACK_IMAGES = (
+    "nitroai/iaitc_iaitc-test_notebook@sha256:1ffad6c57a2863448108819a0fdbbd72ecd5ef89c5543707a751cd958417260f",
+    "nitroai/iaitc_iaitc-test_judge-proxy@sha256:92a95170cbd9d886d28a790496daabd86bf8e979f2d662fdf6968e5bfd36741a",
 )
 S3_PROXY_CONFIG_ERROR = (
     "Missing required environment variables: S3_URL, S3_BUCKET, S3_ACCESS_KEY_ID"
@@ -297,6 +301,7 @@ class DockerBackend:
                 fallback,
                 V3_0_2_FALLBACK_IMAGES[index],
                 V3_0_3_FALLBACK_IMAGES[index],
+                V3_2_0_FALLBACK_IMAGES[index],
             )
             candidates = [primary[index], legacy[index]]
             if saved:
@@ -826,19 +831,29 @@ class DockerBackend:
     @staticmethod
     def _contest_image_unavailable(error: WireError) -> bool:
         details = "\n".join((error.message, *error.logs)).lower()
-        # Docker Hub can report an unpublished contest repository as denied.
-        if any(marker in details for marker in (
-            "denied: requested access to the resource is denied",
+        # Docker's generic missing-repository hint is not a login failure.
+        details = details.replace(
             "repository does not exist or may require 'docker login'",
-        )):
-            return True
-        if any(
-            marker in details
-            for marker in ("denied", "unauthorized", "forbidden", "authentication required", "docker login")
+            "repository does not exist",
+        )
+        # Specific failures take precedence over a generic pull denial.
+        if re.search(
+            r"\b(?:unauthorized|forbidden|authentication (?:required|failed)|authorization failed|"
+            r"docker login|(?:incorrect|invalid) (?:username|password|credentials)|"
+            r"(?<!\S)(?:401|403|429)|toomanyrequests|too many requests|rate[ _-]?limit\w*|"
+            r"timeout|timed out|context deadline exceeded|dial tcp|no such host|"
+            r"connection (?:refused|reset)|network is unreachable|x509)\b",
+            details,
         ):
             return False
+        # Podman can omit Docker's leading "denied:" when reading the manifest.
         return bool(
-            re.search(r"\b(?:(?:manifest|name)[ _]unknown|manifest not found)\b", details)
+            "pull access denied" in details
+            or "requested access to the resource is denied" in details
+            or "repository does not exist" in details
+            or re.search(r"^(?:error response from daemon: )?(?:denied|not found)$", details, re.M)
+            or re.search(r"\b(?:manifest|name)[ _]unknown\b|\bmanifest (?:for \S+ )?not found\b", details)
+            or re.search(r"\bnitroai/\S+ (?:denied|not found)\b", details)
             or re.search(r'failed to resolve reference "?([^"\s]+)"?: \1: not found\b', details)
         )
 
@@ -887,7 +902,7 @@ class DockerBackend:
                 fallback = FALLBACK_IMAGES[index]
                 await progress(
                     "pulling",
-                    f"Contest image unavailable; using official Nitro fallback {fallback}",
+                    f"Contest image unavailable; using shared fallback {fallback}",
                 )
                 if policy == "always" or not await self._image_present(fallback):
                     message = f"Pulling fallback image {step}/{len(selected)}: {fallback}"
@@ -1009,19 +1024,19 @@ class DockerBackend:
 
         await progress(
             "pulling",
-            "Contest proxy cannot start without S3 configuration; using the official Nitro fallback proxy. "
+            "Contest proxy cannot start without S3 configuration; using the shared fallback proxy. "
             "Protected task files still require judge authorization.",
         )
         if not cached:
             await self._pull_image(
-                fallback, f"Pulling official Nitro submission proxy fallback: {fallback}", progress
+                fallback, f"Pulling shared fallback proxy: {fallback}", progress
             )
 
         with open(self.compose_path(org, competition), encoding="utf-8") as stream:
             compose = json.load(stream)
         compose["services"]["submission-proxy"]["image"] = fallback
         self._atomic_compose(self.compose_path(org, competition), compose)
-        await progress("applying", "Restarting Play services with the official Nitro fallback proxy")
+        await progress("applying", "Restarting Play services with the shared fallback proxy")
         await self.run(
             self.compose_command(
                 org,

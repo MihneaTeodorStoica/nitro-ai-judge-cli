@@ -760,7 +760,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(command[:2] == ["docker", "tag"] for command in commands))
         self.assertTrue(
             any(
-                "using official Nitro fallback" in call.args[1]
+                "using shared fallback" in call.args[1]
                 for call in progress.await_args_list
             )
         )

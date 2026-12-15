@@ -29,18 +29,15 @@ class TUIRequirements(unittest.IsolatedAsyncioTestCase):
         with self.auth_patches(tasks=[task]), patch.dict(tui.os.environ, {"NO_COLOR": "1"}):
             app = tui.NitroTUI(manager_client=fixtures.FakeManager())
             async with app.run_test(size=(120, 34)) as pilot:
-                await pilot.pause(.2)
+                await fixtures.wait_for_ui(lambda: app.current_task == task)
                 app.action_view(1)
                 overview = app.query_one("#view-overview")
                 search = app.query_one("#overview-search")
                 count = app.query_one("#overview-match-count", Static)
                 result = app.query_one("#overview-search-result", Static)
-                for _ in range(20):
-                    if overview.max_scroll_y >= 7:
-                        break
-                    await pilot.pause(.05)
+                await fixtures.wait_for_ui(lambda: app.focused is overview and overview.max_scroll_y >= 7)
                 overview.scroll_to(y=7, animate=False, immediate=True)
-                await fixtures.wait_for_ui(lambda: overview.scroll_y > 0)
+                await fixtures.wait_for_ui(lambda: overview.scroll_y == 7)
                 original_scroll = overview.scroll_y
                 original_focus = app.query_one("#view-nav", tui.Tabs)
                 app.set_focus(original_focus, scroll_visible=False)
@@ -60,28 +57,35 @@ class TUIRequirements(unittest.IsolatedAsyncioTestCase):
                     field.value = "needle"
                     await fixtures.wait_for_ui(lambda: str(count.content) == "Match 1/2")
                     self.assertIn(">Needle", result.content.plain)
-                    await pilot.press("enter", "shift+f3")
-                    await pilot.pause()
+                    await pilot.press("enter")
+                    await fixtures.wait_for_ui(lambda: app.focused is overview)
+                    await pilot.press("shift+f3")
+                    await fixtures.wait_for_ui(lambda: overview.scroll_y > 20)
                     self.assertEqual(str(count.content), "Match 2/2")
-                    self.assertGreater(overview.scroll_y, 20)
                     await pilot.press("f3")
-                    await pilot.pause()
-                    self.assertEqual(str(count.content), "Match 1/2")
+                    await fixtures.wait_for_ui(lambda: str(count.content) == "Match 1/2")
                     await pilot.press("f3")
+                    await fixtures.wait_for_ui(lambda: str(count.content) == "Match 2/2")
                     await pilot.resize_terminal(60, 20)
-                    await pilot.pause()
-                    self.assertEqual(str(count.content), "Match 2/2")
-                    row = next(
-                        i for i, line in enumerate(result.content.wrap(result.content_region.width))
-                        if ">NEEDLE" in line.plain
-                    )
-                    marker_y = result.region.y + row
-                    self.assertLessEqual(search.region.bottom, marker_y)
-                    self.assertLess(marker_y, overview.region.bottom)
 
+                    def last_match_visible():
+                        width = result.content_region.width
+                        if not width or overview.region.right > 60:
+                            return False
+                        return any(
+                            ">NEEDLE" in line.plain
+                            and search.region.bottom <= result.region.y + i < overview.region.bottom
+                            for i, line in enumerate(result.content.wrap(width))
+                        )
+
+                    await fixtures.wait_for_ui(last_match_visible)
+                    self.assertEqual(str(count.content), "Match 2/2")
+                    main_screen = app.screen
                     await pilot.press("?")
+                    await fixtures.wait_for_ui(lambda: isinstance(app.screen, tui.HelpScreen))
                     self.assertEqual(app.screen.context, "Overview search")
                     await pilot.press("escape")
+                    await fixtures.wait_for_ui(lambda: app.screen is main_screen and app.focused is overview)
                     self.assertTrue(search.display)
                     await pilot.press("escape")
                     await fixtures.wait_for_ui(lambda: not search.display and app.focused is original_focus)

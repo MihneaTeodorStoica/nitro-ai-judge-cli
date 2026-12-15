@@ -81,21 +81,28 @@ content through stdin. New pulls prefer the official competition images:
 - `nitroai/{org}_{competition}_notebook:latest`
 - `nitroai/{org}_{competition}_judge-proxy:latest`
 
-The [Nitro Docker Hub catalog](https://hub.docker.com/r/nitroai) includes
-both `nitroai/iaitc_iaitc-open-qualifier-2_notebook` and the older
-`nitroai/iaitc-iaitc-open-qualifier-1-notebook` naming style. Play tries the
-older hyphenated name for each role only if the registry confirms the
-underscore name is missing. Authentication and network errors do not
-trigger fallback.
+The [Nitro Docker Hub catalog](https://hub.docker.com/r/nitroai) also uses
+the older `nitroai/{org}-{competition}-notebook:latest` and
+`nitroai/{org}-{competition}-judge-proxy:latest` names. For each service,
+Play tries the hyphenated name if the underscore name is missing or the
+registry denies pull access. Only if both names fail that way does Play use
+the shared fallback for that service. Explicit authentication failures,
+network errors, and rate limits stop the pull. Play also reports any error
+pulling the fallback itself.
 
-New fallback workspaces use Nitro's digest-pinned
-`nitroai/iaitc_iaitc-test_{notebook,judge-proxy}` pair for `linux/amd64`.
-Its startup and proxy code match the [Nitro Contestant Cloud template](https://gitlab.com/nitronlp/contestant-jupyter-server/-/tree/c018575b5e58142e44cdd0055b75acab8151d135).
-The fallback does not reproduce contest-specific packages or grant access
-to protected Judge files.
+The shared images are pinned by digest and built from the
+[CLI maintainer's fork](https://github.com/MihneaTeodorStoica/contestant-jupyter-server):
+
+- `ghcr.io/mihneateodorstoica/nitro-contestant-notebook`
+- `ghcr.io/mihneateodorstoica/nitro-submission-proxy`
+
+The notebook includes PyTorch, scikit-learn, CatBoost, XGBoost, and LightGBM.
+It does not reproduce a contest-specific environment. The proxy does not
+grant access to protected Judge files.
 
 The `missing` and `never` pull policies reuse valid cached images, including
-saved legacy pairs; `never` does not pull.
+saved fallback pairs such as the Nitro IAITC test images from 3.2.0.
+`never` does not pull.
 
 GPU auto-detection, explicit require/disable modes, pull policies, proxy
 environment variables, service capabilities, timeouts, and `/home/jovyan`

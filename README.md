@@ -350,11 +350,14 @@ Lifecycle behavior:
   `--pull always|missing|never` retains Compose-style policy.
 - `--open` opens Jupyter after a successful `play` or `recreate`; commands do
   not open a browser by default.
-- Environments saved by 3.0.2 keep their existing images on `start` and
-  `restart`. Their next `pull`, `play`, or `recreate` updates Compose state to
-  the current shared fallback images when contest-specific images are absent.
-  With `--pull never`, those exact fallback digests must already be cached;
-  otherwise the command fails without changing the saved environment.
+- For each notebook or judge proxy, Play tries Nitro’s underscore naming style
+  first, then its hyphenated style. If Docker Hub denies both pulls or reports
+  the images missing, Play uses the [shared ML runtime](https://github.com/MihneaTeodorStoica/contestant-jupyter-server).
+  Its pinned images include PyTorch, scikit-learn, CatBoost, XGBoost and LightGBM.
+  Network and explicit authentication errors still stop the pull.
+- `start` and `restart` keep saved images. Use `naij play recreate ORG/COMPETITION
+  --pull always` to refresh an existing environment without deleting its workspace.
+  `--pull never` requires cached images and never downloads a replacement.
 
 The retired competition `--port`, `--proxy-port`, and `--bind` flags produce
 guidance instead of publishing a container port. Configure the single manager

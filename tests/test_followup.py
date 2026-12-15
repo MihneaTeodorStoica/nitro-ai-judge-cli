@@ -76,39 +76,45 @@ class TUILifecycleTests(unittest.IsolatedAsyncioTestCase):
         with self.auth_patches(contests=contests, tasks=TASKS):
             app = tui.NitroTUI(manager_client=FakeManager())
             async with app.run_test(size=(110, 30)) as pilot:
-                await pilot.pause(0.2)
+                status = app.query_one("#status-line")
                 contest_list = app.query_one("#contest-list", ListView)
                 contest_filter = app.query_one("#contest-filter", Input)
-                contest_list.focus()
-                await pilot.press("/", "down")
-                self.assertEqual(contest_list.index, 1)
+                await fixtures.wait_for_ui(lambda: str(status.content).endswith("2 contests"))
+                await pilot.press("/")
+                await fixtures.wait_for_ui(lambda: app.focused is contest_filter)
+                await pilot.press("down")
+                await fixtures.wait_for_ui(lambda: contest_list.index == 1)
                 self.assertIsNone(app.current_contest)
                 self.assertIsNone(state.selected_contest())
                 await pilot.press("right")
-                self.assertEqual(contest_filter.value, "other/second")
+                await fixtures.wait_for_ui(lambda: contest_filter.value == "other/second")
                 await pilot.press("escape")
+                await fixtures.wait_for_ui(lambda: app.focused is contest_list)
                 self.assertEqual(contest_filter.value, "")
                 self.assertEqual(contest_list.index, 0)
-                await pilot.press("/", "enter")
-                self.assertIs(app.focused, contest_list)
+                await pilot.press("/")
+                await fixtures.wait_for_ui(lambda: app.focused is contest_filter)
+                await pilot.press("enter")
+                await fixtures.wait_for_ui(lambda: app.focused is contest_list)
                 self.assertIsNone(state.selected_contest())
                 await pilot.press("enter")
-                await pilot.pause(0.2)
+                await fixtures.wait_for_ui(lambda: str(status.content).endswith("2 tasks"))
                 self.assertEqual(state.selected_contest(), ("org", "contest"))
 
                 task_list = app.query_one("#task-list", ListView)
                 task_filter = app.query_one("#task-filter", Input)
                 await pilot.press("/")
+                await fixtures.wait_for_ui(lambda: app.focused is task_filter)
                 task_filter.value = "backend-9"
                 task_filter.cursor_position = len(task_filter.value)
-                await pilot.pause()
+                await fixtures.wait_for_ui(lambda: len(task_list.children) == 1 and task_list.index == 0)
                 await pilot.press("right")
-                self.assertEqual(task_filter.value, "2")
+                await fixtures.wait_for_ui(lambda: task_filter.value == "2")
                 await pilot.press("enter")
-                self.assertIs(app.focused, task_list)
+                await fixtures.wait_for_ui(lambda: app.focused is task_list)
                 self.assertIsNone(state.selected_task())
                 await pilot.press("enter")
-                await pilot.pause(0.2)
+                await fixtures.wait_for_ui(lambda: app.active_pane == "right")
                 self.assertEqual(state.selected_task(), "backend-9")
 
     async def test_submission_filter_preserves_mode_and_does_not_open_preview(self):
@@ -116,32 +122,45 @@ class TUILifecycleTests(unittest.IsolatedAsyncioTestCase):
         partial = {"id": "duplicated", "_mode": "partial", "username": "tester", "state": "success"}
         complete = {**partial, "_mode": "complete", "note": "Match me"}
         foreign = {**complete, "id": "foreign", "username": "someone else"}
-        with self.auth_patches(tasks=TASKS), patch.object(tui, "load_submission", return_value=complete) as load:
+        state.update_cache("submissions", "org/contest/backend-7", [partial])
+        state.set_submission(partial)
+
+        def list_rows(*_args, mode, **_kwargs):
+            return ([partial] if mode == "partial" else [complete, foreign]), 1
+
+        with (
+            self.auth_patches(tasks=TASKS),
+            patch.object(tui, "load_submissions", side_effect=list_rows),
+            patch.object(tui, "load_submission", return_value=complete) as load,
+        ):
             app = tui.NitroTUI(manager_client=FakeManager())
             async with app.run_test(size=(110, 30)) as pilot:
-                await pilot.pause(0.2)
+                await fixtures.wait_for_ui(lambda: app.session.state is not None)
                 app.action_view(3)
-                await pilot.pause(0.2)
-                app.submissions = [partial, complete, foreign]
-                app.current_submission = partial
-                state.set_submission(partial)
-                await app.render_submissions()
-                await pilot.press("/", "down")
+                rows = app.query_one("#submission-list", ListView)
                 field = app.query_one("#submission-filter", Input)
+                await fixtures.wait_for_ui(lambda: len(rows.children) == 2 and rows.index == 0)
+                await pilot.press("/")
+                await fixtures.wait_for_ui(lambda: app.focused is field)
+                await pilot.press("down")
+                await fixtures.wait_for_ui(lambda: rows.index == 1)
                 field.value = "complete"
                 field.cursor_position = len(field.value)
-                await pilot.pause()
+                # The input event rebuilds the list asynchronously, including its highlight.
+                await fixtures.wait_for_ui(lambda: len(rows.children) == 1 and rows.index == 0)
                 self.assertEqual(app.visible_submissions, [complete])
                 self.assertEqual(app.submissions, [partial, complete, foreign])
                 self.assertEqual(app.current_submission["_mode"], "partial")
                 load.assert_not_called()
                 await pilot.press("right")
+                await fixtures.wait_for_ui(lambda: len(rows.children) == 2 and rows.index == 1)
                 self.assertEqual(field.value, "duplicated")
                 await pilot.press("enter")
+                await fixtures.wait_for_ui(lambda: app.focused is rows)
                 self.assertEqual(app.current_submission["_mode"], "partial")
                 load.assert_not_called()
                 await pilot.press("enter")
-                await pilot.pause(0.2)
+                await fixtures.wait_for_ui(lambda: load.called)
                 self.assertEqual(app.current_submission["_mode"], "complete")
                 load.assert_called_once()
                 self.assertEqual(load.call_args.kwargs["mode"], "complete")

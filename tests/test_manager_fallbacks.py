@@ -12,6 +12,7 @@ try:
         FALLBACK_IMAGES,
         V3_0_2_FALLBACK_IMAGES,
         V3_0_3_FALLBACK_IMAGES,
+        V3_2_0_FALLBACK_IMAGES,
     )
     from nitro_ai_judge_cli.play_protocol import WireError
 except ModuleNotFoundError:
@@ -19,10 +20,15 @@ except ModuleNotFoundError:
     FALLBACK_IMAGES = ()
     V3_0_2_FALLBACK_IMAGES = ()
     V3_0_3_FALLBACK_IMAGES = ()
+    V3_2_0_FALLBACK_IMAGES = ()
     WireError = Exception
 
 
-PREVIOUS_FALLBACK_PAIRS = (V3_0_2_FALLBACK_IMAGES, V3_0_3_FALLBACK_IMAGES)
+PREVIOUS_FALLBACK_PAIRS = (
+    V3_0_2_FALLBACK_IMAGES,
+    V3_0_3_FALLBACK_IMAGES,
+    V3_2_0_FALLBACK_IMAGES,
+)
 
 
 @unittest.skipIf(DockerBackend is None, "aiohttp manager extra is not installed")
@@ -76,10 +82,21 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
                     expected,
                 )
 
-    async def test_docker_hub_denial_tries_both_names_then_official_fallback(self) -> None:
+    async def test_unavailable_images_try_both_names_then_shared_fallback(self) -> None:
         for message in (
             "Error response from daemon: denied: requested access to the resource is denied",
             "pull access denied: repository does not exist or may require 'docker login'",
+            "pull access denied",
+            "Error: initializing source docker://nitroai/raise_raise-cup-1_notebook:latest: "
+            "reading manifest latest in docker.io/nitroai/raise_raise-cup-1_notebook: "
+            "requested access to the resource is denied",
+            "manifest for nitroai/raise_raise-cup-1_notebook:latest not found",
+            'failed to resolve reference "docker.io/nitroai/raise_raise-cup-1_notebook:latest": '
+            "docker.io/nitroai/raise_raise-cup-1_notebook:latest: not found",
+            "Error response from daemon: not found",
+            "reading manifest latest in docker.io/nitroai/raise-raise-cup-429-notebook: denied",
+            "Error response from daemon: denied",
+            "NAME_UNKNOWN",
         ):
             with self.subTest(message=message):
                 async def pull_image(image: str, *_args) -> None:
@@ -101,10 +118,33 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
                     ],
                 )
 
-    async def test_authentication_and_network_failure_never_try_another_image(self) -> None:
+    async def test_fallback_error_is_reported_without_trying_another_image(self) -> None:
+        primary, legacy = self.backend.competition_image_pairs("org", "contest")
+        denied = WireError("operation_failed", "pull access denied")
+        failure = WireError("operation_failed", "manifest unknown", logs=("GHCR failure",))
+        self.backend._pull_image = AsyncMock(side_effect=(None, denied, denied, failure))
+
+        with self.assertRaises(WireError) as raised:
+            await self.backend._pull("org", "contest", "always", AsyncMock())
+
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(
+            [call.args[0] for call in self.backend._pull_image.await_args_list],
+            [primary[0], primary[1], legacy[1], FALLBACK_IMAGES[1]],
+        )
+
+    async def test_authentication_network_and_rate_limits_stop_image_selection(self) -> None:
         for message in (
             "manifest unknown: unauthorized",
+            "pull access denied: authentication required",
+            "pull access denied: please run docker login",
+            "pull access denied: unauthorized: incorrect username or password",
+            "denied: requested access to the resource is denied: 403 Forbidden",
+            "pull access denied: toomanyrequests: You have reached your pull rate limit",
+            "pull access denied: 429 Too Many Requests",
             "Get https://registry-1.docker.io: dial tcp: i/o timeout",
+            "pull access denied: Get https://registry-1.docker.io: connection refused",
+            "error getting credentials: executable file not found in $PATH",
         ):
             with self.subTest(message=message):
                 self.backend._pull_image = AsyncMock(
@@ -135,7 +175,7 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
         self.backend._pull_image.assert_not_awaited()
 
     async def test_competitions_share_pinned_fallback_references(self) -> None:
-        cached = {*V3_0_2_FALLBACK_IMAGES, *V3_0_3_FALLBACK_IMAGES}
+        cached = {image for pair in PREVIOUS_FALLBACK_PAIRS for image in pair}
         primary_attempts: list[str] = []
 
         async def pull_image(image: str, *_args) -> None:
