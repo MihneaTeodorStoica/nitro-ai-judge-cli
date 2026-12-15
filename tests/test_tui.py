@@ -486,22 +486,23 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
             )
             app = tui.NitroTUI()
             async with app.run_test(size=(120, 34)) as pilot:
-                await pilot.pause(0.2)
                 contests = app.query_one("#contest-list", ListView)
                 tasks = app.query_one("#task-list", ListView)
+                status = app.query_one("#status-line", Static)
+                await wait_for_ui(lambda: str(status.content).endswith("2 contests"))
                 self.assertEqual(len(contests.children), 2)
 
+                field = app.query_one("#contest-filter", Input)
                 await pilot.press("/")
-                app.query_one("#contest-filter", Input).value = "Second"
-                await pilot.pause(0.1)
-                self.assertEqual(len(contests.children), 1)
+                await wait_for_ui(lambda: app.focused is field)
+                field.value = "Second"
+                await wait_for_ui(lambda: len(contests.children) == 1)
                 await pilot.press("escape")
-                await pilot.pause(0.1)
-                self.assertEqual(len(contests.children), 2)
+                await wait_for_ui(lambda: len(contests.children) == 2 and app.focused is contests)
 
                 contests.index = 0
                 await pilot.press("enter")
-                await pilot.pause(0.2)
+                await wait_for_ui(lambda: str(status.content).endswith(f"{len(TASKS)} tasks"))
                 self.assertEqual(app.active_pane, "tasks")
                 labels = [
                     str(item.query_one("Label").content) for item in tasks.children
@@ -509,18 +510,17 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(labels, ["1. First Task\nFirst synopsis", "2. Second Task\nSecond synopsis"])
 
                 await pilot.press("j", "enter")
-                await pilot.pause(0.2)
-                self.assertEqual(app.current_task["id"], "backend-9")
+                await wait_for_ui(lambda: app.current_task and app.current_task["id"] == "backend-9")
                 self.assertEqual(state.selected_task(), "backend-9")
                 self.assertEqual(app.active_pane, "right")
 
                 await pilot.press("left", "left", "right")
-                await pilot.pause(0.1)
-                self.assertEqual(app.active_pane, "tasks")
+                await wait_for_ui(lambda: app.active_pane == "tasks")
                 self.assertEqual(tasks.index, 1)
                 self.assertEqual(app.current_task["id"], "backend-9")
                 await pilot.press("right")
 
+                views = app.query_one("#task-views", ContentSwitcher)
                 for number, view_id in (
                     ("2", "view-data"),
                     ("3", "view-submissions"),
@@ -528,22 +528,15 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                     ("1", "view-overview"),
                 ):
                     await pilot.press(number)
-                    await pilot.pause(0.05)
-                    self.assertEqual(
-                        app.query_one("#task-views", ContentSwitcher).current,
-                        view_id,
-                    )
+                    await wait_for_ui(lambda: views.current == view_id)
 
                 await pilot.press("?")
-                await pilot.pause()
-                self.assertIsInstance(app.screen, tui.HelpScreen)
+                await wait_for_ui(lambda: isinstance(app.screen, tui.HelpScreen))
                 await pilot.press("?")
-                await pilot.pause()
-                self.assertNotIsInstance(app.screen, tui.HelpScreen)
+                await wait_for_ui(lambda: not isinstance(app.screen, tui.HelpScreen))
 
                 await pilot.press("left", "r")
-                await pilot.pause(0.1)
-                self.assertGreaterEqual(load_tasks.call_count, 2)
+                await wait_for_ui(lambda: load_tasks.call_count >= 2)
                 await pilot.press("q")
             self.assertTrue(app.return_value is None or app.return_value == 0)
 
@@ -717,18 +710,21 @@ class TUIPilotTests(unittest.IsolatedAsyncioTestCase):
                 await click_rendered(pilot, tasks.children[1])
                 await wait_for_ui(lambda: app.current_task and app.current_task["id"] == "backend-9")
 
-                for tab_id, number, view_id in (
-                    ("tab-data", 2, "view-data"),
-                    ("tab-submissions", 3, "view-submissions"),
-                    ("tab-play", 4, "view-play"),
-                    ("tab-overview", 1, "view-overview"),
+                views = app.query_one("#task-views", ContentSwitcher)
+                for tab_id, view_id in (
+                    ("tab-data", "view-data"),
+                    ("tab-submissions", "view-submissions"),
+                    ("tab-play", "view-play"),
+                    ("tab-overview", "view-overview"),
                 ):
-                    await click_rendered(pilot, app.query_one(f"#{tab_id}"))
-                    await wait_for_ui(lambda: app.active_view == number)
-                    self.assertEqual(
-                        app.query_one("#task-views", ContentSwitcher).current,
-                        view_id,
-                    )
+                    with self.subTest(tab=tab_id):
+                        await click_rendered(pilot, app.query_one(f"#{tab_id}"))
+                        await wait_for_ui(lambda: views.current == view_id)
+                        if view_id == "view-submissions":
+                            # The owned-count badge can shift the next tab
+                            # while the background request is drawing it.
+                            await wait_for_ui(lambda: str(status.content).endswith("0 submissions"))
+                        await pilot.pause()
 
                 await pilot.press("l", "right", "h", "left")
                 await pilot.pause(0.1)
