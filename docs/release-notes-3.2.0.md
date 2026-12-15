@@ -12,6 +12,8 @@ Manager API v1 and minimum CLI compatibility remain unchanged.
 - Replayable streaming uploads, disk-spooled atomic downloads, raw stdout task
   downloads, response-size limits, and safe dynamic category completion.
 - Checked-in and served OpenAPI 3.1 contract with schema/route parity tests.
+- Play dashboard competition groups for Running, Future, and Past, sorted by
+  Judge schedule without changing workspace status or actions.
 - TUI filesystem suggestions, Overview match navigation, contextual footer/help,
   Play progress/cancellation, and follow/pause logs with bounded retention.
 - A dismissible welcome on the first interactive TUI run. Set
@@ -28,6 +30,10 @@ Manager API v1 and minimum CLI compatibility remain unchanged.
 - SPDX metadata, bundled font licenses, and development image publication branch.
 - Background refreshes no longer override queued TUI tab selections.
 - Windows multipart replay now checks file metadata consistently.
+- NVIDIA GPU detection now supports CDI for Podman and native Docker GPU
+  requests, while keeping CPU-only launches and explicit GPU requirements.
+- New fallback workspaces use Nitro's pinned December template images.
+  Both official underscore and older hyphenated contest tags are supported.
 
 ## Release tooling and remaining gates
 

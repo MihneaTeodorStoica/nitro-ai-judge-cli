@@ -1869,6 +1869,20 @@
           "title": {
             "type": "string"
           },
+          "competitionStart": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Judge competition start in Unix milliseconds, when known."
+          },
+          "competitionEnd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "description": "Judge competition end in Unix milliseconds, when known."
+          },
           "workspace_state": {
             "type": "string",
             "enum": [

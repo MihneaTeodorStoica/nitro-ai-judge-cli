@@ -1,6 +1,6 @@
 "use strict";
 
-const CACHE = "naij-play-manager-offline-v4";
+const CACHE = "naij-play-manager-offline-v5";
 const OFFLINE = "/nitro/assets/offline.html";
 const ASSETS = [
   OFFLINE,

@@ -4,28 +4,25 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 try:
     from nitro_ai_judge_cli.manager.backend import (
         DockerBackend,
         FALLBACK_IMAGES,
         V3_0_2_FALLBACK_IMAGES,
+        V3_0_3_FALLBACK_IMAGES,
     )
     from nitro_ai_judge_cli.play_protocol import WireError
 except ModuleNotFoundError:
     DockerBackend = None
     FALLBACK_IMAGES = ()
     V3_0_2_FALLBACK_IMAGES = ()
+    V3_0_3_FALLBACK_IMAGES = ()
     WireError = Exception
 
 
-NEXT_FALLBACK_IMAGES = (
-    "ghcr.io/mihneateodorstoica/nitro-contestant-notebook@sha256:"
-    + "1" * 64,
-    "ghcr.io/mihneateodorstoica/nitro-submission-proxy@sha256:"
-    + "2" * 64,
-)
+PREVIOUS_FALLBACK_PAIRS = (V3_0_2_FALLBACK_IMAGES, V3_0_3_FALLBACK_IMAGES)
 
 
 @unittest.skipIf(DockerBackend is None, "aiohttp manager extra is not installed")
@@ -37,16 +34,16 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         self.tempdir.cleanup()
 
-    def saved_3_0_2_backend(self, suffix: str) -> DockerBackend:
+    def saved_backend(self, suffix: str, images: tuple[str, str]) -> DockerBackend:
         backend = DockerBackend(f"{self.tempdir.name}/{suffix}", "manager:test")
         backend._atomic_compose(
             backend.compose_path("org", "contest"),
             backend._compose(
                 "org",
                 "contest",
-                gpu=False,
+                gpu=None,
                 pull_policy="never",
-                images=V3_0_2_FALLBACK_IMAGES,
+                images=images,
             ),
         )
         return backend
@@ -63,6 +60,8 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
         for published, expected in (
             (official, official),
             (legacy, (official[0], legacy[0], official[1], legacy[1])),
+            ((official[0], legacy[1]), (official[0], official[1], legacy[1])),
+            ((legacy[0], official[1]), (official[0], legacy[0], official[1])),
         ):
             with self.subTest(published=published):
                 async def pull_image(image: str, *_args) -> None:
@@ -112,7 +111,7 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
         self.backend._pull_image.assert_not_awaited()
 
     async def test_competitions_share_pinned_fallback_references(self) -> None:
-        cached: set[str] = set()
+        cached = {*V3_0_2_FALLBACK_IMAGES, *V3_0_3_FALLBACK_IMAGES}
         primary_attempts: list[str] = []
 
         async def pull_image(image: str, *_args) -> None:
@@ -139,7 +138,7 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
             self.backend._compose(
                 "org",
                 "first",
-                gpu=False,
+                gpu=None,
                 pull_policy="never",
                 images=first_resolved,
             ),
@@ -214,7 +213,7 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
         self.backend._atomic_compose(
             self.backend.compose_path("org", "contest"),
             self.backend._compose(
-                "org", "contest", gpu=False, pull_policy="never", images=legacy
+                "org", "contest", gpu=None, pull_policy="never", images=legacy
             ),
         )
         self.backend._image_present = AsyncMock(
@@ -231,25 +230,17 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(images[role]["fallback"] for role in images))
 
     async def test_valid_saved_fallback_pair_remains_selected_when_contest_images_are_cached(self) -> None:
-        self.backend._atomic_compose(
-            self.backend.compose_path("org", "contest"),
-            self.backend._compose(
-                "org",
-                "contest",
-                gpu=False,
-                pull_policy="never",
-                images=FALLBACK_IMAGES,
-            ),
-        )
-        self.backend._image_present = AsyncMock(return_value=True)
+        for index, saved in enumerate((FALLBACK_IMAGES, *PREVIOUS_FALLBACK_PAIRS)):
+            with self.subTest(saved=saved):
+                backend = self.saved_backend(str(index), saved)
+                backend._image_present = AsyncMock(return_value=True)
 
-        images = await self.backend.images("org", "contest")
+                images = await backend.images("org", "contest")
 
-        self.assertEqual(
-            tuple(images[role]["name"] for role in ("notebook", "proxy")),
-            FALLBACK_IMAGES,
-        )
-        self.assertTrue(all(images[role]["fallback"] for role in images))
+                for role, name in zip(("notebook", "proxy"), saved):
+                    self.assertEqual(images[role]["name"], name)
+                    self.assertTrue(images[role]["fallback"])
+                    self.assertEqual(images[role]["fallback_source"], name)
 
     async def test_cache_only_recreate_and_restart_keep_saved_legacy_pair_and_workspace(self) -> None:
         _, legacy = self.backend.competition_image_pairs("org", "contest")
@@ -257,7 +248,7 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
         self.backend._atomic_compose(
             path,
             self.backend._compose(
-                "org", "contest", gpu=False, pull_policy="never",
+                "org", "contest", gpu=None, pull_policy="never",
                 workspace_name="legacy-workspace", images=legacy,
             ),
         )
@@ -280,7 +271,7 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
         self.backend._image_present = AsyncMock(return_value=True)
         self.backend._pull_image = AsyncMock()
         self.backend._write_volume_file = AsyncMock()
-        self.backend._gpu_enabled = AsyncMock(return_value=False)
+        self.backend._gpu_mode = AsyncMock(return_value=None)
         self.backend._wait_services_with_proxy_fallback = AsyncMock()
 
         for action in ("recreate", "restart"):
@@ -309,52 +300,41 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
                 )
         self.backend._pull_image.assert_not_awaited()
 
-    async def test_start_and_restart_preserve_saved_3_0_2_fallbacks(self) -> None:
-        for action in ("start", "restart"):
-            with self.subTest(action=action):
-                backend = self.saved_3_0_2_backend(action)
-                backend._pull = AsyncMock()
-                backend.run = AsyncMock(return_value=(0, "", ""))
-                backend._wait_services_with_proxy_fallback = AsyncMock()
-                backend.inspect_competition = AsyncMock(return_value={})
+    async def test_start_and_restart_preserve_saved_fallbacks(self) -> None:
+        for index, saved in enumerate(PREVIOUS_FALLBACK_PAIRS):
+            for action in ("start", "restart"):
+                with self.subTest(saved=saved, action=action):
+                    backend = self.saved_backend(f"{index}-{action}", saved)
+                    backend._pull = AsyncMock()
+                    backend.run = AsyncMock(return_value=(0, "", ""))
+                    backend._wait_services_with_proxy_fallback = AsyncMock()
+                    backend.inspect_competition = AsyncMock(return_value={})
 
-                with patch(
-                    "nitro_ai_judge_cli.manager.backend.FALLBACK_IMAGES",
-                    NEXT_FALLBACK_IMAGES,
-                ):
                     await backend.perform("org", "contest", action, {}, AsyncMock())
 
-                self.assertEqual(
-                    backend._saved_images("org", "contest"),
-                    V3_0_2_FALLBACK_IMAGES,
-                )
-                backend._pull.assert_not_awaited()
+                    self.assertEqual(backend._saved_images("org", "contest"), saved)
+                    backend._pull.assert_not_awaited()
 
-    async def test_pull_play_recreate_migrate_only_to_cached_3_0_3_fallbacks(self) -> None:
-        for cached in (True, False):
-            for action in ("pull", "play", "recreate"):
-                with self.subTest(cached=cached, action=action):
-                    backend = self.saved_3_0_2_backend(f"{cached}-{action}")
-                    backend._image_present = AsyncMock(
-                        side_effect=lambda image: cached and image in NEXT_FALLBACK_IMAGES
-                    )
-                    backend._pull_image = AsyncMock()
-                    backend.run = AsyncMock(return_value=(0, "", ""))
-                    backend.inspect_competition = AsyncMock(return_value={})
-                    backend._prepare_legacy = AsyncMock(
-                        return_value={
-                            "workspace": backend.names("org", "contest")["workspace"]
-                        }
-                    )
-                    backend._write_volume_file = AsyncMock()
-                    backend._gpu_enabled = AsyncMock(return_value=False)
-                    backend._wait_services_with_proxy_fallback = AsyncMock()
-                    backend._finish_legacy = AsyncMock()
+    async def test_pull_play_recreate_migrate_only_to_cached_current_fallbacks(self) -> None:
+        for index, saved in enumerate(PREVIOUS_FALLBACK_PAIRS):
+            for cached in ((), FALLBACK_IMAGES):
+                for action in ("pull", "play", "recreate"):
+                    with self.subTest(saved=saved, cached=bool(cached), action=action):
+                        backend = self.saved_backend(f"{index}-{bool(cached)}-{action}", saved)
+                        backend._image_present = AsyncMock(side_effect=cached.__contains__)
+                        backend._pull_image = AsyncMock()
+                        backend.run = AsyncMock(return_value=(0, "", ""))
+                        backend.inspect_competition = AsyncMock(return_value={})
+                        backend._prepare_legacy = AsyncMock(
+                            return_value={
+                                "workspace": backend.names("org", "contest")["workspace"]
+                            }
+                        )
+                        backend._write_volume_file = AsyncMock()
+                        backend._gpu_mode = AsyncMock(return_value=None)
+                        backend._wait_services_with_proxy_fallback = AsyncMock()
+                        backend._finish_legacy = AsyncMock()
 
-                    with patch(
-                        "nitro_ai_judge_cli.manager.backend.FALLBACK_IMAGES",
-                        NEXT_FALLBACK_IMAGES,
-                    ):
                         operation = backend.perform(
                             "org",
                             "contest",
@@ -369,11 +349,10 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
                                 await operation
                             self.assertEqual(raised.exception.status, 409)
 
-                    self.assertEqual(
-                        backend._saved_images("org", "contest"),
-                        NEXT_FALLBACK_IMAGES if cached else V3_0_2_FALLBACK_IMAGES,
-                    )
-                    backend._pull_image.assert_not_awaited()
+                        self.assertEqual(
+                            backend._saved_images("org", "contest"), cached or saved
+                        )
+                        backend._pull_image.assert_not_awaited()
 
     async def test_delete_image_never_removes_shared_fallbacks(self) -> None:
         primary, legacy = self.backend.competition_image_pairs("org", "contest")
@@ -392,7 +371,6 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
             if call.args[0][:3] == ["docker", "image", "rm"]
         ]
         self.assertEqual(removed, [*primary, *legacy])
-        self.assertTrue(all(image not in removed for image in (*FALLBACK_IMAGES, *V3_0_2_FALLBACK_IMAGES)))
 
 
 if __name__ == "__main__":

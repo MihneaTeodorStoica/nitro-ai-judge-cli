@@ -127,7 +127,7 @@ class ManagerBackendModelTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             backend = DockerBackend(directory, "manager:test")
             compose = backend._compose(
-                "org", "contest", gpu=True, pull_policy="never"
+                "org", "contest", gpu="docker", pull_policy="never"
             )
         notebook = compose["services"]["jupyter-server"]
         proxy = compose["services"]["submission-proxy"]
@@ -166,6 +166,20 @@ class ManagerBackendModelTests(unittest.TestCase):
         self.assertEqual(
             notebook["labels"]["org.nitro-ai.naij.play.identity"], "org/contest"
         )
+
+    def test_cdi_gpu_configuration_is_limited_to_the_notebook(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            backend = DockerBackend(directory, "manager:test")
+            services = backend._compose(
+                "org", "contest", gpu="cdi-unlabeled", pull_policy="never"
+            )["services"]
+        notebook = services["jupyter-server"]
+        proxy = services["submission-proxy"]
+        self.assertEqual(notebook["devices"], ["nvidia.com/gpu=all"])
+        self.assertEqual(notebook["environment"]["NVIDIA_DRIVER_CAPABILITIES"], "compute,utility")
+        self.assertEqual(notebook["security_opt"], ["label=disable"])
+        self.assertNotIn("devices", proxy)
+        self.assertNotIn("label=disable", proxy["security_opt"])
 
     def test_redaction_removes_complete_sensitive_headers_and_values(self) -> None:
         value = redact(
@@ -231,7 +245,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_saved_adopted_workspace_survives_legacy_container_removal(self) -> None:
         compose = self.backend._compose(
-            "org", "contest", gpu=False, pull_policy="never", workspace_name="legacy"
+            "org", "contest", gpu=None, pull_policy="never", workspace_name="legacy"
         )
         self.backend._atomic_compose(
             self.backend.compose_path("org", "contest"), compose
@@ -348,7 +362,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         )
     async def test_start_retries_read_only_jupyter_home_mount_migration(self) -> None:
         compose = self.backend._compose(
-            "org", "contest", gpu=False, pull_policy="never"
+            "org", "contest", gpu=None, pull_policy="never"
         )
         notebook = compose["services"]["jupyter-server"]
         notebook["volumes"][1] = (
@@ -496,7 +510,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.backend._atomic_compose(
             self.backend.compose_path("org", "contest"),
             self.backend._compose(
-                "org", "contest", gpu=False, pull_policy="never", images=primary
+                "org", "contest", gpu=None, pull_policy="never", images=primary
             ),
         )
         error = WireError(
@@ -547,7 +561,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.backend._atomic_compose(
             self.backend.compose_path("org", "contest"),
             self.backend._compose(
-                "org", "contest", gpu=False, pull_policy="never", images=legacy
+                "org", "contest", gpu=None, pull_policy="never", images=legacy
             ),
         )
         error = WireError(
@@ -598,7 +612,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.backend._atomic_compose(
             self.backend.compose_path("org", "contest"),
             self.backend._compose(
-                "org", "contest", gpu=False, pull_policy="never", images=FALLBACK_IMAGES
+                "org", "contest", gpu=None, pull_policy="never", images=FALLBACK_IMAGES
             ),
         )
         removed_images: set[str] = set()
@@ -642,7 +656,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
             self.backend._compose(
                 "org",
                 "contest",
-                gpu=False,
+                gpu=None,
                 pull_policy="never",
                 images=FALLBACK_IMAGES,
             ),
@@ -745,7 +759,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(command[:2] == ["docker", "tag"] for command in commands))
         self.assertTrue(
             any(
-                "using fallback" in call.args[1]
+                "using official Nitro fallback" in call.args[1]
                 for call in progress.await_args_list
             )
         )
@@ -759,7 +773,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.backend._atomic_compose(
             self.backend.compose_path("org", "contest"),
             self.backend._compose(
-                "org", "contest", gpu=False, pull_policy="never", images=legacy
+                "org", "contest", gpu=None, pull_policy="never", images=legacy
             ),
         )
         self.backend._image_present = AsyncMock(
@@ -770,7 +784,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(images["notebook"]["fallback_source"], FALLBACK_IMAGES[0])
         self.assertEqual(images["proxy"]["name"], FALLBACK_IMAGES[1])
         compose = self.backend._compose(
-            "org", "contest", gpu=False, pull_policy="never", images=FALLBACK_IMAGES
+            "org", "contest", gpu=None, pull_policy="never", images=FALLBACK_IMAGES
         )
         self.assertEqual(
             compose["services"]["jupyter-server"]["image"], FALLBACK_IMAGES[0]
@@ -1122,6 +1136,7 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
                 "title": "Nationala IX-X 2026",
                 "featured": True,
                 "competitionStart": 123,
+                "competitionEnd": 456,
                 "obsolete_runtime_field": True,
             },
         )
@@ -1161,6 +1176,7 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["title"], "Nationala IX-X 2026")
         self.assertTrue(snapshot["featured"])
         self.assertEqual(snapshot["competitionStart"], 123)
+        self.assertEqual(snapshot["competitionEnd"], 456)
         self.assertFalse(snapshot["image_fallback"])
         self.assertEqual(snapshot["workspace_state"], "running")
         self.assertNotIn("obsolete_runtime_field", snapshot)
@@ -1383,6 +1399,7 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
                 "competitionSlug": f"filler-{index:03d}",
                 "title": f"Filler {index}",
                 "competitionStart": 3_000_000 - index,
+                "competitionEnd": "unknown" if index == 1 else 4_000_000,
             }
             for index in range(200)
         ]
@@ -1392,6 +1409,7 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
                 "competitionSlug": competition,
                 "title": title,
                 "competitionStart": started,
+                "competitionEnd": started + 1_000_000,
             }
             for competition, title, started in (
                 ("ready-error-unhealthy", "Ready error unhealthy", 6_000_000),
@@ -1497,6 +1515,10 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(competitions[-1]["reference"], "org/missing-error")
         self.assertEqual(competitions[-1]["competitionStart"], 9_000_000)
+        self.assertEqual(competitions[-1]["competitionEnd"], 10_000_000)
+        invalid_schedule = next(item for item in competitions if item["reference"] == "org/filler-001")
+        self.assertIsNone(invalid_schedule["competitionStart"])
+        self.assertIsNone(invalid_schedule["competitionEnd"])
         featured = {
             item["reference"] for item in competitions if item.get("featured")
         }
@@ -1531,6 +1553,7 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cached_featured["featured"])
         self.assertEqual(cached_featured["title"], "Filler 0")
         self.assertEqual(cached_featured["competitionStart"], 3_000_000)
+        self.assertEqual(cached_featured["competitionEnd"], 4_000_000)
 
     async def test_latest_operation_survives_refresh_with_error_details(self) -> None:
         self.store.upsert_competition(
@@ -1604,12 +1627,9 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(operation["id"], "operation-2")
         self.assertEqual(operation["status"], "complete")
 
-    async def test_dashboard_paginates_and_searches_the_full_competition_list(self) -> None:
+    async def test_dashboard_loads_catalog_and_supports_workspace_actions(self) -> None:
         response = await self.client.get("/nitro/assets/app.js", headers=self.host)
         script = await response.text()
-        self.assertIn("const PAGE_SIZE = 25", script)
-        self.assertIn("matches.slice(start, start + PAGE_SIZE)", script)
-        self.assertIn("keywords.every(keyword => haystack.includes(keyword))", script)
         self.assertIn('refresh ? "?refresh=true" : cached ? "?cached=true" : ""', script)
         self.assertIn('addEventListener("click", () => load({ refresh: true }))', script)
         self.assertIn("competition.operation", script)
@@ -1619,8 +1639,6 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('operation.status === "failed"', script)
         self.assertIn('return "error"', script)
         self.assertIn("return competition.image_state", script)
-        self.assertIn("effectiveImageState(item) === imageFilter.dataset.value", script)
-        self.assertIn("status(imageStatus, effectiveImageState(competition))", script)
         self.assertIn(
             'actionButton("Remove images", "delete-image", "danger")', script
         )
@@ -1774,7 +1792,7 @@ class ManagerRouteTests(unittest.IsolatedAsyncioTestCase):
         worker_script = await worker.text()
         self.assertEqual(worker.headers["Service-Worker-Allowed"], "/nitro/")
         self.assertEqual(worker.headers["Cache-Control"], "no-cache")
-        self.assertIn('CACHE = "naij-play-manager-offline-v4"', worker_script)
+        self.assertIn('CACHE = "naij-play-manager-offline-v5"', worker_script)
         self.assertIn('const OFFLINE = "/nitro/assets/offline.html"', worker_script)
         self.assertLess(
             worker_script.index("fetch(event.request)"),

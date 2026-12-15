@@ -345,8 +345,9 @@ Lifecycle behavior:
   interactive use. Automation must pass `--force`.
 - `logs` is redacted before it leaves the manager; `logs --follow` streams it.
 - `cancel` requests cancellation of the latest queued or running operation.
-- `--gpu` requires GPU access, `--no-gpu` disables it, and the default probes
-  automatically. `--pull always|missing|never` retains Compose-style policy.
+- `play` and `recreate` probe NVIDIA access through CDI first and Docker GPU
+  requests second. `--gpu` requires usable access; `--no-gpu` skips detection.
+  `--pull always|missing|never` retains Compose-style policy.
 - `--open` opens Jupyter after a successful `play` or `recreate`; commands do
   not open a browser by default.
 - Environments saved by 3.0.2 keep their existing images on `start` and

@@ -15,6 +15,8 @@ HISTORY_PAGE_LIMIT = 200
 HISTORY_MAX_OFFSET = 100000
 HISTORY_MESSAGE_LIMIT = 2048
 HISTORY_FAILURE_TYPE_LIMIT = 128
+COMPETITION_SCHEDULE_FIELDS = ("competitionStart", "competitionEnd")
+COMPETITION_CATALOG_FIELDS = ("title", "featured", *COMPETITION_SCHEDULE_FIELDS)
 
 
 class ManagerStore:
@@ -117,7 +119,7 @@ class ManagerStore:
             snapshot = dict(snapshot)
             if existing:
                 previous = json.loads(existing["snapshot"])
-                for field in ("title", "featured", "competitionStart"):
+                for field in COMPETITION_CATALOG_FIELDS:
                     if field not in snapshot and field in previous:
                         snapshot[field] = previous[field]
             db.execute(

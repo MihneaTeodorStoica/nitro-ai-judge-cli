@@ -139,6 +139,14 @@ def contract() -> dict:
                 "organization": slug,
                 "competition": slug,
                 "title": string,
+                "competitionStart": {
+                    "type": ["number", "null"],
+                    "description": "Judge competition start in Unix milliseconds, when known.",
+                },
+                "competitionEnd": {
+                    "type": ["number", "null"],
+                    "description": "Judge competition end in Unix milliseconds, when known.",
+                },
                 "workspace_state": enum(WorkspaceState),
                 "image_state": enum(ImageState),
                 "service_health": enum(ServiceHealth),

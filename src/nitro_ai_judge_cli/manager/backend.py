@@ -23,6 +23,7 @@ from ..play_protocol import (
     WorkspaceState,
     competition_key,
 )
+from .gpu import DRIVER_CAPABILITIES, GPU_LABEL_OPT_IN, GpuMode, detect_gpu, gpu_service_options
 
 
 Progress = Callable[[str, str], Awaitable[None]]
@@ -32,12 +33,17 @@ SHARED_NETWORK = "naij-play"
 JUPYTER_CONFIG_DIR = "/etc/naij-jupyter"
 JUPYTER_CONFIG_PATH = f"{JUPYTER_CONFIG_DIR}:/etc/jupyter"
 PULL_PROGRESS_INTERVAL = 1
-# Nitro publishes no designated default; its generic test pair matches a real contest pair.
+# Nitro's published test pair matches the c018575b contestant-jupyter-server template.
+FALLBACK_IMAGES = (
+    "nitroai/iaitc_iaitc-test_notebook@sha256:1ffad6c57a2863448108819a0fdbbd72ecd5ef89c5543707a751cd958417260f",
+    "nitroai/iaitc_iaitc-test_judge-proxy@sha256:92a95170cbd9d886d28a790496daabd86bf8e979f2d662fdf6968e5bfd36741a",
+)
+# These earlier pins are recognized only from saved environments.
 V3_0_2_FALLBACK_IMAGES = (
     "nitroai/nitro-test-notebook@sha256:9dd89d1c276b550c1c9bf05b7cf60761996a3dec0bc3a013400221416d8ec22e",
     "nitroai/nitro-test-judge-proxy@sha256:46542d51497d689b7d57acf85b143dc52e4022246afedae0d04dc1325358fd24",
 )
-FALLBACK_IMAGES = (
+V3_0_3_FALLBACK_IMAGES = (
     "ghcr.io/mihneateodorstoica/nitro-contestant-notebook@sha256:d683327e259d4f1fa9a40203295269b3009a18e8a6d0274e17685efd0e9e3ee0",
     "ghcr.io/mihneateodorstoica/nitro-submission-proxy@sha256:57fb32ae07fd6a231a317796508fa05b3d9902f1b2a2ee1be4937a5f85e39bea",
 )
@@ -287,7 +293,11 @@ class DockerBackend:
 
         async def resolve(index: int) -> dict[str, Any]:
             fallback = FALLBACK_IMAGES[index]
-            old_fallback = V3_0_2_FALLBACK_IMAGES[index]
+            fallbacks = (
+                fallback,
+                V3_0_2_FALLBACK_IMAGES[index],
+                V3_0_3_FALLBACK_IMAGES[index],
+            )
             candidates = [primary[index], legacy[index]]
             if saved:
                 image = saved[index]
@@ -296,14 +306,14 @@ class DockerBackend:
                 if image in candidates:
                     candidates.remove(image)
                     candidates.insert(0, image)
-                elif image in (fallback, old_fallback):
+                elif image in fallbacks:
                     candidates.insert(0, image)
-                    if image == old_fallback:
+                    if image != fallback:
                         candidates.append(fallback)
 
             for candidate in candidates:
                 if await self._image_present(candidate):
-                    use_fallback = candidate in (fallback, old_fallback)
+                    use_fallback = candidate in fallbacks
                     return {
                         "name": candidate,
                         "state": ImageState.READY.value,
@@ -469,41 +479,17 @@ class DockerBackend:
             timeout=60,
         )
 
-    async def _gpu_enabled(self, image: str, requested: str) -> bool:
-        if requested == "disabled":
-            return False
-        code, _, stderr = await self.run(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "--gpus",
-                "all",
-                "--entrypoint",
-                "nvidia-smi",
-                image,
-            ],
-            check=False,
-            timeout=45,
+    async def _gpu_mode(self, image: str, requested: bool | None) -> GpuMode | None:
+        return await detect_gpu(
+            self.run, image, requested, allow_unlabeled=os.environ.get(GPU_LABEL_OPT_IN) == "1"
         )
-        if code == 0:
-            return True
-        if requested == "required":
-            reason = (stderr.strip().splitlines() or ["GPU runtime unavailable"])[-1]
-            raise WireError(
-                ErrorType.OPERATION_FAILED.value,
-                f"GPU requested but unavailable: {reason}",
-                stage="validating",
-                status=409,
-            )
-        return False
 
     def _compose(
         self,
         org: str,
         competition: str,
         *,
-        gpu: bool,
+        gpu: GpuMode | None,
         pull_policy: str,
         workspace_name: str | None = None,
         images: tuple[str, str] | None = None,
@@ -545,16 +531,9 @@ class DockerBackend:
             },
             "labels": {**common_labels, f"{LABEL_PREFIX}.role": "jupyter"},
         }
-        if gpu:
-            notebook_service["deploy"] = {
-                "resources": {
-                    "reservations": {
-                        "devices": [
-                            {"driver": "nvidia", "count": "all", "capabilities": ["gpu"]}
-                        ]
-                    }
-                }
-            }
+        if gpu is not None:
+            notebook_service.update(gpu_service_options(gpu))
+            notebook_service["environment"]["NVIDIA_DRIVER_CAPABILITIES"] = DRIVER_CAPABILITIES
         return {
             "name": names["project"],
             "services": {
@@ -904,7 +883,7 @@ class DockerBackend:
                 fallback = FALLBACK_IMAGES[index]
                 await progress(
                     "pulling",
-                    f"No contest image is published; using fallback {fallback}",
+                    f"No contest image is published; using official Nitro fallback {fallback}",
                 )
                 if policy == "always" or not await self._image_present(fallback):
                     message = f"Pulling fallback image {step}/{len(selected)}: {fallback}"
@@ -1026,18 +1005,19 @@ class DockerBackend:
 
         await progress(
             "pulling",
-            "Contest proxy requires unavailable S3 configuration; using compatible fallback",
+            "Contest proxy cannot start without S3 configuration; using the official Nitro fallback proxy. "
+            "Protected task files still require judge authorization.",
         )
         if not cached:
             await self._pull_image(
-                fallback, f"Pulling compatible submission proxy fallback: {fallback}", progress
+                fallback, f"Pulling official Nitro submission proxy fallback: {fallback}", progress
             )
 
         with open(self.compose_path(org, competition), encoding="utf-8") as stream:
             compose = json.load(stream)
         compose["services"]["submission-proxy"]["image"] = fallback
         self._atomic_compose(self.compose_path(org, competition), compose)
-        await progress("applying", "Restarting Play services with compatible fallback")
+        await progress("applying", "Restarting Play services with the official Nitro fallback proxy")
         await self.run(
             self.compose_command(
                 org,
@@ -1099,7 +1079,13 @@ class DockerBackend:
             self._atomic_compose(compose_path, compose)
             return await self.inspect_competition(org, competition)
         if action in {"play", "recreate"}:
-            await progress("preparing", "Preparing private workspace and configuration")
+            assert resolved_images is not None
+            gpu = await self._gpu_mode(resolved_images[0], options.get("gpu"))
+            message = (
+                "Preparing private workspace and configuration"
+                if gpu is None else f"Preparing private workspace with NVIDIA GPU ({gpu})"
+            )
+            await progress("preparing", message)
             legacy_context = await self._prepare_legacy(
                 org, competition, adoption, progress
             )
@@ -1145,19 +1131,13 @@ class DockerBackend:
                 await self._write_volume_file(
                     names["config"], "migrated", b"", config_labels, mode=0o644
                 )
-                gpu_requested = (
-                "required" if options.get("gpu") is True else "disabled" if options.get("gpu") is False else "auto"
-                )
-                assert resolved_images is not None
-                images = resolved_images
-                gpu = await self._gpu_enabled(images[0], gpu_requested)
                 compose = self._compose(
                     org,
                     competition,
                     gpu=gpu,
                     pull_policy="never",
                     workspace_name=str(legacy_context["workspace"]),
-                    images=images,
+                    images=resolved_images,
                 )
                 self._atomic_compose(compose_path, compose)
                 await progress("applying", "Starting competition services")

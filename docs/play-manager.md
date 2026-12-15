@@ -11,6 +11,11 @@ state. The manager mounts the selected local API socket and includes the Docker
 CLI plus Compose plugin, which also speaks Podman's Docker-compatible API. It
 is not Docker-in-Docker.
 
+The dashboard groups competitions by the Judge schedule: **Running** by
+nearest deadline, **Future** by earliest start, and **Past** by most recent
+end. Entries with no usable dates appear under **Schedule unavailable**.
+The Workspace column still reports the separate local container state.
+
 The default endpoint is `http://localhost:51123/nitro/`. Jupyter and the
 submission proxy retain internal ports 8888 and 9000 but are not published.
 The manager joins their shared external `naij-play` network and forwards:
@@ -23,6 +28,24 @@ The proxy supports request and response headers, redirects, cookies, REST,
 terminals, and bidirectional WebSockets. Jupyter receives a manager-owned
 configuration volume with its full stable base URL, forwarded-header trust,
 and remote access enabled. The notebook image's entrypoint remains unchanged.
+
+## GPU notebooks
+
+Play and Recreate probe the selected notebook image through NVIDIA CDI
+(`nvidia.com/gpu=all`) or Docker device requests. If a probe succeeds, the
+manager starts the notebook with the same device access, including
+`nvidia-smi` support. `--gpu` rejects a launch without working NVIDIA access;
+`--no-gpu` skips both probes. Recreate an existing environment to change its
+GPU settings without deleting its workspace.
+
+On an SELinux host, prefer configuring device access in host policy. If CDI
+reports `Insufficient Permissions` and you trust the notebook image, you can
+explicitly allow a per-container SELinux exception:
+`NAIJ_GPU_ALLOW_UNLABELED=1 naij play manager update --yes`. This only
+disables labeling for a GPU notebook after both normal probes fail and the
+CDI probe succeeds without the label. It does not change host policy, the
+proxy, or CPU notebooks. Set the variable to `0` on manager update to remove
+the opt-in, then recreate the notebook.
 
 ## Host state and manager state
 
@@ -58,10 +81,21 @@ content through stdin. New pulls prefer the official competition images:
 - `nitroai/{org}_{competition}_notebook:latest`
 - `nitroai/{org}_{competition}_judge-proxy:latest`
 
-If the registry confirms that an official image is missing, Play tries its
-legacy hyphenated name before the pinned fallback. Authentication and network
-errors do not trigger this fallback. The `missing` and `never` pull policies
-reuse valid cached images, including saved legacy pairs; `never` does not pull.
+The [Nitro Docker Hub catalog](https://hub.docker.com/r/nitroai) includes
+both `nitroai/iaitc_iaitc-open-qualifier-2_notebook` and the older
+`nitroai/iaitc-iaitc-open-qualifier-1-notebook` naming style. Play tries the
+older hyphenated name for each role only if the registry confirms the
+underscore name is missing. Authentication and network errors do not
+trigger fallback.
+
+New fallback workspaces use Nitro's digest-pinned
+`nitroai/iaitc_iaitc-test_{notebook,judge-proxy}` pair for `linux/amd64`.
+Its startup and proxy code match the [Nitro Contestant Cloud template](https://gitlab.com/nitronlp/contestant-jupyter-server/-/tree/c018575b5e58142e44cdd0055b75acab8151d135).
+The fallback does not reproduce contest-specific packages or grant access
+to protected Judge files.
+
+The `missing` and `never` pull policies reuse valid cached images, including
+saved legacy pairs; `never` does not pull.
 
 GPU auto-detection, explicit require/disable modes, pull policies, proxy
 environment variables, service capabilities, timeouts, and `/home/jovyan`

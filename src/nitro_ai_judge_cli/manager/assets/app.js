@@ -2,7 +2,14 @@
   "use strict";
   const PAGE_SIZE = 25;
   const SUCCESS_DISMISS_MS = 5000;
+  const MAX_TIMEOUT_MS = 2 ** 31 - 1;
   const DISMISSED_OPERATIONS_KEY = "naij-dismissed-operations";
+  const SCHEDULE_GROUPS = {
+    running: { title: "Running", sortField: "competitionEnd" },
+    future: { title: "Future", sortField: "competitionStart" },
+    past: { title: "Past", sortField: "competitionEnd", descending: true },
+    unavailable: { title: "Schedule unavailable" },
+  };
   const state = {
     competitions: [],
     page: 1,
@@ -11,6 +18,7 @@
     refreshFailed: false,
     alertRetry: null,
     syncTimer: null,
+    scheduleTimer: null,
     events: null,
     operationTimers: new Map(),
     successTimers: new Map(),
@@ -19,8 +27,9 @@
     deleteRef: null,
   };
   const csrf = document.querySelector('meta[name="csrf-token"]').content;
-  const rows = document.querySelector("#competition-rows");
-  const template = document.querySelector("#competition-row-template");
+  const table = document.querySelector("#competition-rows");
+  const groupTemplate = document.querySelector("#competition-group-template");
+  const rowTemplate = document.querySelector("#competition-row-template");
   const search = document.querySelector("#search");
   const imageFilter = document.querySelector("#image-filter");
   const workspaceFilter = document.querySelector("#workspace-filter");
@@ -72,7 +81,7 @@
     cancelAutoDismiss(operationId);
     state.dismissedOperations.add(operationId);
     saveOperationSet(DISMISSED_OPERATIONS_KEY, state.dismissedOperations);
-    const operationRow = [...rows.querySelectorAll(".operation-row")].find(node => node.dataset.operationId === operationId);
+    const operationRow = [...table.querySelectorAll(".operation-row")].find(node => node.dataset.operationId === operationId);
     if (operationRow) operationRow.hidden = true;
   }
 
@@ -127,7 +136,7 @@
 
   function restoreRowFocus(value) {
     if (!value) return;
-    const row = [...rows.querySelectorAll(".competition-row")].find(node => node.dataset.reference === value.reference);
+    const row = [...table.querySelectorAll(".competition-row")].find(node => node.dataset.reference === value.reference);
     row?.querySelector(`[data-action="${value.action}"]`)?.focus({ preventScroll: true });
   }
 
@@ -271,6 +280,72 @@
     filterClosers.set(menu, close);
   }
 
+  function validScheduleTimestamp(value) {
+    return Number.isFinite(value) && value >= 0 && value <= 8_640_000_000_000_000;
+  }
+
+  function schedulePhase({ competitionStart: start, competitionEnd: end }, now) {
+    if (
+      (start != null && !validScheduleTimestamp(start)) ||
+      (end != null && !validScheduleTimestamp(end)) ||
+      (start != null && end != null && start > end)
+    ) return "unavailable";
+    if (start != null && now < start) return "future";
+    if (end != null && now >= end) return "past";
+    return start != null && end != null ? "running" : "unavailable";
+  }
+
+  function schedulePhaseUpdate(nextTransition) {
+    clearTimeout(state.scheduleTimer);
+    if (!Number.isFinite(nextTransition)) return;
+    const delay = Math.max(0, Math.ceil(nextTransition - Date.now()));
+    state.scheduleTimer = setTimeout(() => {
+      if (Date.now() >= nextTransition) render();
+      else schedulePhaseUpdate(nextTransition);
+    }, Math.min(delay, MAX_TIMEOUT_MS));
+  }
+
+  function renderCompetition(group, competition) {
+    const fragment = rowTemplate.content.cloneNode(true);
+    const row = fragment.querySelector(".competition-row");
+    const operationRow = fragment.querySelector(".operation-row");
+    row.dataset.reference = competition.reference;
+    operationRow.dataset.operationFor = competition.reference;
+    fragment.querySelector(".competition-title").textContent = competition.title || competition.competition;
+    fragment.querySelector(".competition-ref").textContent = competition.reference;
+    const imageStatus = fragment.querySelector(".image-status");
+    status(imageStatus, effectiveImageState(competition));
+    const fallbackSources = Object.values(competition.images || {}).filter(image => image.fallback).map(image => image.fallback_source);
+    if (fallbackSources.length) imageStatus.title = `Using fallback: ${fallbackSources.join(", ")}`;
+    status(fragment.querySelector(".workspace-status"), competition.workspace_state);
+    status(fragment.querySelector(".health-status"), competition.service_health);
+    const actions = fragment.querySelector(".actions");
+    if (competition.workspace_state === "running") {
+      actions.append(actionButton("Open", "open", "primary"), actionButton("Copy link", "copy-link"), actionButton("Stop", "stop"), actionButton("Restart", "restart"));
+    } else if (competition.workspace_state === "stopped") {
+      actions.append(actionButton("Start", "start", "primary"), actionButton("Recreate", "recreate"));
+    } else if (competition.workspace_state === "ready") {
+      actions.append(actionButton("Play", "play", "primary"), actionButton("Recreate", "recreate"));
+    } else {
+      actions.append(actionButton("Play", "play", "primary"), actionButton("Pull", "pull"));
+    }
+    const hasContainers = ["running", "stopped"].includes(competition.workspace_state);
+    if (hasContainers) {
+      actions.append(actionButton("Delete container", "delete-container", "danger"));
+    } else {
+      if (competition.image_state === "ready") {
+        actions.append(actionButton("Remove images", "delete-image", "danger"));
+      }
+      if (competition.workspace_state === "ready") {
+        actions.append(actionButton("Delete volume", "delete-menu", "danger"));
+      }
+    }
+    const busy = ["queued", "running"].includes(competition.operation?.status);
+    for (const button of actions.querySelectorAll("button")) button.disabled = busy;
+    group.append(fragment);
+    showOperation(operationRow, competition);
+  }
+
   function render() {
     const priorFocus = rememberRowFocus();
     for (const timer of state.operationTimers.values()) clearInterval(timer);
@@ -280,61 +355,63 @@
     for (const frame of state.successFrames.values()) cancelAnimationFrame(frame);
     state.successFrames.clear();
     const keywords = search.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const matches = state.competitions.filter(item => {
-      const haystack = `${item.reference} ${item.title || ""}`.toLowerCase();
-      const match = keywords.every(keyword => haystack.includes(keyword));
-      return match && (!imageFilter.dataset.value || effectiveImageState(item) === imageFilter.dataset.value) && (!workspaceFilter.dataset.value || item.workspace_state === workspaceFilter.dataset.value);
-    });
-    const pageCount = Math.max(1, Math.ceil(matches.length / PAGE_SIZE));
+    const image = imageFilter.dataset.value;
+    const workspace = workspaceFilter.dataset.value;
+    const groups = { running: [], future: [], past: [], unavailable: [] };
+    const now = Date.now();
+    let matchCount = 0;
+    let nextTransition = Infinity;
+    for (const competition of state.competitions) {
+      if (image && effectiveImageState(competition) !== image) continue;
+      if (workspace && competition.workspace_state !== workspace) continue;
+      if (keywords.length) {
+        const haystack = `${competition.reference} ${competition.title || ""}`.toLowerCase();
+        if (!keywords.every(keyword => haystack.includes(keyword))) continue;
+      }
+      const phase = schedulePhase(competition, now);
+      groups[phase].push(competition);
+      matchCount++;
+      if (phase === "future") {
+        nextTransition = Math.min(nextTransition, competition.competitionStart);
+      } else if (
+        phase === "running" ||
+        (phase === "unavailable" && competition.competitionStart == null && validScheduleTimestamp(competition.competitionEnd))
+      ) {
+        nextTransition = Math.min(nextTransition, competition.competitionEnd);
+      }
+    }
+    schedulePhaseUpdate(nextTransition);
+
+    const pageCount = Math.max(1, Math.ceil(matchCount / PAGE_SIZE));
     state.page = Math.min(state.page, pageCount);
     const start = (state.page - 1) * PAGE_SIZE;
-    const visible = matches.slice(start, start + PAGE_SIZE);
-    rows.replaceChildren();
-    for (const competition of visible) {
-      const fragment = template.content.cloneNode(true);
-      const row = fragment.querySelector(".competition-row");
-      const operationRow = fragment.querySelector(".operation-row");
-      row.dataset.reference = competition.reference;
-      operationRow.dataset.operationFor = competition.reference;
-      fragment.querySelector(".competition-title").textContent = competition.title || competition.competition;
-      fragment.querySelector(".competition-ref").textContent = competition.reference;
-      const imageStatus = fragment.querySelector(".image-status");
-      status(imageStatus, effectiveImageState(competition));
-      const fallbackSources = Object.values(competition.images || {}).filter(image => image.fallback).map(image => image.fallback_source);
-      if (fallbackSources.length) imageStatus.title = `Using fallback: ${fallbackSources.join(", ")}`;
-      status(fragment.querySelector(".workspace-status"), competition.workspace_state);
-      status(fragment.querySelector(".health-status"), competition.service_health);
-      const actions = fragment.querySelector(".actions");
-      if (competition.workspace_state === "running") {
-        actions.append(actionButton("Open", "open", "primary"), actionButton("Copy link", "copy-link"), actionButton("Stop", "stop"), actionButton("Restart", "restart"));
-      } else if (competition.workspace_state === "stopped") {
-        actions.append(actionButton("Start", "start", "primary"), actionButton("Recreate", "recreate"));
-      } else if (competition.workspace_state === "ready") {
-        actions.append(actionButton("Play", "play", "primary"), actionButton("Recreate", "recreate"));
-      } else {
-        actions.append(actionButton("Play", "play", "primary"), actionButton("Pull", "pull"));
+    const end = Math.min(start + PAGE_SIZE, matchCount);
+    while (table.tBodies.length) table.tBodies[0].remove();
+    // The global page can overlap several groups, including only part of each.
+    let offset = 0;
+    for (const [phase, { title, sortField, descending }] of Object.entries(SCHEDULE_GROUPS)) {
+      if (offset >= end) break;
+      const competitions = groups[phase];
+      const first = Math.max(0, start - offset);
+      const last = Math.min(end - offset, competitions.length);
+      offset += competitions.length;
+      if (first >= last) continue;
+      if (sortField) {
+        const direction = descending ? -1 : 1;
+        competitions.sort((a, b) => direction * (a[sortField] - b[sortField]));
       }
-      const hasContainers = ["running", "stopped"].includes(competition.workspace_state);
-      if (hasContainers) {
-        actions.append(actionButton("Delete container", "delete-container", "danger"));
-      } else {
-        if (competition.image_state === "ready") {
-          actions.append(actionButton("Remove images", "delete-image", "danger"));
-        }
-        if (competition.workspace_state === "ready") {
-          actions.append(actionButton("Delete volume", "delete-menu", "danger"));
-        }
-      }
-      const busy = ["queued", "running"].includes(competition.operation?.status);
-      for (const button of actions.querySelectorAll("button")) button.disabled = busy;
-      rows.append(fragment);
-      if (competition.operation) showOperation(competition.reference, competition.operation);
+      const group = groupTemplate.content.firstElementChild.cloneNode(true);
+      const heading = group.rows[0].cells[0];
+      heading.id = `schedule-${phase}`;
+      heading.textContent = title;
+      group.setAttribute("aria-labelledby", heading.id);
+      for (let index = first; index < last; index++) renderCompetition(group, competitions[index]);
+      table.append(group);
     }
-    const end = Math.min(start + visible.length, matches.length);
-    count.textContent = matches.length ? `${start + 1}–${end} of ${matches.length} competitions` : "0 competitions";
-    empty.hidden = matches.length !== 0 || !state.loaded;
-    if (!matches.length && state.loaded) {
-      const filtered = Boolean(keywords.length || imageFilter.dataset.value || workspaceFilter.dataset.value);
+    count.textContent = matchCount ? `${start + 1}–${end} of ${matchCount} competitions` : "0 competitions";
+    empty.hidden = matchCount !== 0 || !state.loaded;
+    if (!matchCount && state.loaded) {
+      const filtered = Boolean(keywords.length || image || workspace);
       if (state.refreshFailed && !state.competitions.length) {
         emptyTitle.textContent = "Refresh failed";
         emptyMessage.textContent = "The saved competition list could not be refreshed.";
@@ -400,8 +477,6 @@
     const current = state.competitions.find(item => item.reference === reference);
     if (!current) return;
     current.operation = value.operation;
-    state.competitions = [current, ...state.competitions.filter(item => item !== current)];
-    state.page = 1;
     render();
   }
 
@@ -456,15 +531,12 @@
   }
 
   function updateElapsedClocks() {
-    for (const operationRow of rows.querySelectorAll(".operation-row[data-elapsed-at]")) updateElapsedClock(operationRow);
+    for (const operationRow of table.querySelectorAll(".operation-row[data-elapsed-at]")) updateElapsedClock(operationRow);
   }
 
-  function showOperation(reference, operation) {
-    const operationRow = [...rows.querySelectorAll(".operation-row")].find(node => node.dataset.operationFor === reference);
-    if (!operationRow || !operation) return;
-    if (state.dismissedOperations.has(operation.id)) return;
-    const competition = state.competitions.find(item => item.reference === reference);
-    if (competition) competition.operation = operation;
+  function showOperation(operationRow, competition) {
+    const operation = competition.operation;
+    if (!operation || state.dismissedOperations.has(operation.id)) return;
     updateOperation(operationRow, operation);
     if (operation.status === "complete") scheduleAutoDismiss(operation, operationRow);
     if (["complete", "failed", "cancelled", "interrupted"].includes(operation.status)) return;
@@ -474,9 +546,9 @@
       try {
         const latest = await api(`/nitro/api/v1/operations/${operationId}`);
         if (state.operationTimers.get(operationId) !== timer) return;
-        const previousImageState = competition && effectiveImageState(competition);
-        if (competition) competition.operation = latest;
-        const imageStateChanged = competition && previousImageState !== effectiveImageState(competition);
+        const previousImageState = effectiveImageState(competition);
+        competition.operation = latest;
+        const imageStateChanged = previousImageState !== effectiveImageState(competition);
         if (imageStateChanged) render();
         else updateOperation(operationRow, latest);
         if (["complete", "failed", "cancelled", "interrupted"].includes(latest.status)) {
@@ -500,7 +572,7 @@
     state.operationTimers.set(operationId, timer);
   }
 
-  rows.addEventListener("click", async event => {
+  table.addEventListener("click", async event => {
     const cancel = event.target.closest(".operation-cancel");
     if (cancel) {
       const operationRow = cancel.closest(".operation-row");

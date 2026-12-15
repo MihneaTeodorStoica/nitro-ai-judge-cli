@@ -113,7 +113,8 @@ code, pre, .competition-ref, .result-count { font-family: ui-monospace, SFMono-R
 table { width: 100%; border-collapse: collapse; }
 th { padding: 12px 14px; color: var(--muted); text-align: left; font: 700 .68rem/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .08em; text-transform: uppercase; }
 td { padding: 16px 14px; border-top: 1px solid var(--line); vertical-align: middle; }
-th:last-child, td.actions { text-align: right; }
+th[scope="col"]:last-child, td.actions { text-align: right; }
+.competition-group-heading { padding-block: 9px; border-top: 1px solid var(--line); background: var(--canvas); color: var(--ink); font-size: .75rem; text-transform: none; }
 .competition-title { display: block; font-size: .98rem; }
 .competition-ref { display: block; margin-top: 4px; color: var(--muted); font-size: .74rem; }
 .status { display: inline-flex; gap: 7px; align-items: center; font-size: .82rem; font-weight: 680; text-transform: capitalize; }
@@ -195,6 +196,7 @@ dialog p { margin: 0; }
   .ledger { overflow: visible; border: 0; background: transparent; }
   thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
   table, tbody, tr, td { display: block; width: 100%; }
+  .competition-group-heading { display: block; padding: 9px 0; border-top: 0; }
   .competition-row { margin-bottom: 14px; padding: 7px 14px 14px; background: var(--surface); border-top: 3px solid var(--navy); }
   .competition-row td { display: grid; grid-template-columns: 95px 1fr; padding: 9px 0; border: 0; text-align: left; }
   .competition-row td::before { content: attr(data-label); color: var(--muted); font: 700 .65rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .07em; text-transform: uppercase; }

@@ -638,6 +638,11 @@ class ManagerConfigurationTests(unittest.TestCase):
             "/run/user/1000/podman/podman.sock:/var/run/docker.sock",
             service["volumes"],
         )
+        self.assertNotIn("NAIJ_GPU_ALLOW_UNLABELED", service["environment"])
+        opted_in = generate_manager_compose(
+            {**config, "gpu_allow_unlabeled": True}, endpoint
+        )["services"]["manager"]
+        self.assertEqual(opted_in["environment"]["NAIJ_GPU_ALLOW_UNLABELED"], "1")
 
     def test_tls_healthcheck_uses_https_without_loopback_verification(self) -> None:
         paths = state.ensure_state_dir().play_manager

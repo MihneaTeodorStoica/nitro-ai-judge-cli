@@ -33,6 +33,8 @@ from ..play_protocol import (
 )
 from .backend import Backend, DockerBackend, LABEL_PREFIX, redact
 from .store import (
+    COMPETITION_CATALOG_FIELDS,
+    COMPETITION_SCHEDULE_FIELDS,
     HISTORY_FAILURE_TYPE_LIMIT,
     HISTORY_MAX_OFFSET,
     HISTORY_MESSAGE_LIMIT,
@@ -367,7 +369,7 @@ def _upsert_snapshot(
 ) -> bool:
     previous = app["store"].competition(key) or {}
     merged = dict(snapshot)
-    for field in ("title", "featured", "competitionStart"):
+    for field in COMPETITION_CATALOG_FIELDS:
         if field not in merged and field in previous:
             merged[field] = previous[field]
     if _semantic_snapshot(previous) == _semantic_snapshot(merged):
@@ -552,13 +554,22 @@ async def competitions(request: web.Request) -> web.Response:
                 "reference": key,
                 "title": item.get("title") or existing.get("title") or competition,
                 "featured": bool(item.get("featured")),
-                "competitionStart": item.get(
-                    "competitionStart", existing.get("competitionStart")
-                ),
                 "image_state": existing.get("image_state", "missing"),
                 "workspace_state": existing.get("workspace_state", "missing"),
                 "service_health": existing.get("service_health", "unknown"),
             }
+            for field in COMPETITION_SCHEDULE_FIELDS:
+                if field not in item:
+                    continue
+                date = item[field]
+                # Judge sends Unix milliseconds. An invalid endpoint invalidates
+                # the pair rather than making it look like a partial schedule.
+                if date is not None and not (
+                    type(date) in (int, float) and 0 <= date <= 8_640_000_000_000_000
+                ):
+                    snapshot.update(dict.fromkeys(COMPETITION_SCHEDULE_FIELDS))
+                    break
+                snapshot[field] = date
             merged[key] = snapshot
             _upsert_snapshot(request.app, key, org, competition, snapshot)
     for item in merged.values():

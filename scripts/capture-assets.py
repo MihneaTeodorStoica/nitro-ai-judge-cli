@@ -15,6 +15,7 @@ from pathlib import Path
 import secrets
 from shutil import copyfile
 import tempfile
+import time
 from urllib.parse import urlsplit
 from unittest.mock import patch
 
@@ -142,6 +143,17 @@ async def capture_tui(output: Path) -> None:
 
 
 async def capture_manager(output: Path) -> None:
+    now_ms = time.time_ns() // 1_000_000
+    day_ms = 86_400_000
+    schedule = ((-1, 1), (1, 2), (-2, -1))
+    contests = [
+        {
+            **contest,
+            "competitionStart": now_ms + start * day_ms,
+            "competitionEnd": now_ms + end * day_ms,
+        }
+        for contest, (start, end) in zip(CONTESTS, schedule, strict=True)
+    ]
     store = ManagerStore(str(output / "manager.db"))
     app = manager_app.create_app(
         store=store,
@@ -153,7 +165,7 @@ async def capture_manager(output: Path) -> None:
     )
     with (
         patch.object(store, "credentials", return_value={"fixture_connected": True}),
-        patch.object(manager_app, "_remote_competitions", return_value=([], False)),
+        patch.object(manager_app, "_remote_competitions", return_value=(contests, False)),
     ):
         async with TestServer(app) as server:
             origin = str(server.make_url("/")).rstrip("/")
@@ -178,6 +190,9 @@ async def capture_manager(output: Path) -> None:
                 page = await context.new_page()
                 await page.goto(origin + "/nitro/")
                 await expect(page.locator(".competition-row")).to_have_count(len(SCENARIOS))
+                await expect(page.locator('th[scope="rowgroup"]')).to_have_text(
+                    ["Running", "Future", "Past"]
+                )
                 for slug, _, image, workspace, health in SCENARIOS:
                     row = page.locator(f'.competition-row[data-reference="{ORG}/{slug}"]')
                     await expect(row.locator(".image-status")).to_have_text(image, ignore_case=True)

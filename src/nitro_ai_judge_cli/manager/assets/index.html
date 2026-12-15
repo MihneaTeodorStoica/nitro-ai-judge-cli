@@ -6,8 +6,8 @@
   <meta name="csrf-token" content="__CSRF_TOKEN__">
   <title>Nitro Play</title>
   <link rel="icon" type="image/svg+xml" href="/nitro/assets/logo.svg">
-  <link rel="stylesheet" href="/nitro/assets/app.css?v=4">
-  <script src="/nitro/assets/app.js?v=4" defer></script>
+  <link rel="stylesheet" href="/nitro/assets/app.css?v=5">
+  <script src="/nitro/assets/app.js?v=5" defer></script>
 </head>
 <body>
   <header class="masthead">
@@ -88,9 +88,8 @@
     </div>
 
     <section class="ledger" aria-label="Competitions">
-      <table>
+      <table id="competition-rows">
         <thead><tr><th scope="col">Competition</th><th scope="col">Image</th><th scope="col">Workspace</th><th scope="col">Health</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
-        <tbody id="competition-rows"></tbody>
       </table>
       <div class="empty-state" id="empty-state" hidden>
         <h2 id="empty-title">No competitions</h2>
@@ -109,6 +108,10 @@
     Made with &lt;3 by Mihnea-Teodor Stoica, for the
     <span class="judge-preview" tabindex="0" aria-describedby="nitro-preview">Nitro AI Judge<span class="judge-preview-card" id="nitro-preview" role="tooltip"><img src="/nitro/assets/nitro-duck.png" alt="Brown-and-white hand-drawn Nitro duck mascot"></span></span>
   </footer>
+
+  <template id="competition-group-template">
+    <tbody role="rowgroup"><tr><th scope="rowgroup" colspan="5" class="competition-group-heading"></th></tr></tbody>
+  </template>
 
   <template id="competition-row-template">
     <tr class="competition-row">
