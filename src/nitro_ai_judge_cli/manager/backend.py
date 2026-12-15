@@ -489,10 +489,13 @@ class DockerBackend:
         await self.run(
             [
                 "docker", "run", "--rm", "--pull", "never", "--network", "none",
-                "--user", "1000:100", "--cap-drop", "ALL",
+                "--user", "0:0", "--cap-drop", "ALL",
+                "--cap-add", "DAC_OVERRIDE", "--cap-add", "CHOWN",
                 "--security-opt", "no-new-privileges",
-                "-v", f"{workspace}:/home/jovyan", "--entrypoint", "/bin/mkdir",
-                image, "-p", "/home/jovyan/.config",
+                "-v", f"{workspace}:/home/jovyan", "--entrypoint", "/bin/sh",
+                image, "-ec",
+                "if [ ! -d /home/jovyan/.config ]; then "
+                "mkdir /home/jovyan/.config; chown -h 1000:100 /home/jovyan/.config; fi",
             ],
             timeout=60,
         )

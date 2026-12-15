@@ -204,6 +204,23 @@ class ManagerInstallIntegrationTests(unittest.TestCase):
                 text=True,
             ).split()
             self.assertEqual(len(containers), 2)
+            notebook_id = subprocess.check_output(
+                [
+                    "docker", "ps", "-q",
+                    "--filter", f"label=org.nitro-ai.naij.play.identity={reference}",
+                    "--filter", "label=org.nitro-ai.naij.play.role=jupyter",
+                ],
+                text=True,
+            ).strip()
+            # This image has no pre-existing jovyan home. Docker seeds it as root.
+            subprocess.run(
+                [
+                    "docker", "exec", "--user", "1000:100", notebook_id, "sh", "-ec",
+                    "test -w /home/jovyan/.config; "
+                    "test \"$(stat -c %u:%a /home/jovyan/.config/jupyterlab-colab)\" = 1000:700",
+                ],
+                check=True,
+            )
             subprocess.run(["docker", "stop", *containers], check=True, stdout=subprocess.DEVNULL)
             self._wait_cached(client, reference, "stopped")
             subprocess.run(["docker", "start", *containers], check=True, stdout=subprocess.DEVNULL)
