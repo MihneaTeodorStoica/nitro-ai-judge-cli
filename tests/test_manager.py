@@ -353,9 +353,10 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.backend._volume_details = AsyncMock(return_value=None)
         self.backend._write_volume_file = AsyncMock(side_effect=asyncio.CancelledError)
         self.backend._rollback_legacy = AsyncMock()
+        self.backend.run = AsyncMock(side_effect=AssertionError("CPU-only rollback must not invoke Docker"))
         with self.assertRaises(asyncio.CancelledError):
             await self.backend.perform(
-                "org", "contest", "play", {"pull": "never"}, AsyncMock()
+                "org", "contest", "play", {"pull": "never", "gpu": False}, AsyncMock()
             )
         self.backend._rollback_legacy.assert_awaited_once_with(
             "org", "contest", context
