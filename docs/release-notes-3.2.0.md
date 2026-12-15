@@ -1,6 +1,6 @@
 # 3.2.0 — contest workflow improvements
 
-Proposed minor release; manager API v1 and minimum CLI compatibility remain.
+Manager API v1 and minimum CLI compatibility remain unchanged.
 
 ## Added
 
@@ -14,6 +14,8 @@ Proposed minor release; manager API v1 and minimum CLI compatibility remain.
 - Checked-in and served OpenAPI 3.1 contract with schema/route parity tests.
 - TUI filesystem suggestions, Overview match navigation, contextual footer/help,
   Play progress/cancellation, and follow/pause logs with bounded retention.
+- A dismissible welcome on the first interactive TUI run. Set
+  `NAIJ_NO_GREETING=1` to skip it.
 - Seeded real-UI screenshots and a ten-second keyboard GIF.
 
 ## Fixed
@@ -24,19 +26,14 @@ Proposed minor release; manager API v1 and minimum CLI compatibility remain.
 - Submission cache query identity and scoring-mode preservation.
 - Confirmed set/unset-final controls with stale-selection guards.
 - SPDX metadata, bundled font licenses, and development image publication branch.
-- Windows mixed-path regression and clear-text diagnostic test fixture.
+- Background refreshes no longer override queued TUI tab selections.
+- Windows multipart replay now checks file metadata consistently.
 
 ## Release tooling and remaining gates
 
-- ARM64 build/tool/import checks now include real entrypoint health/identity
-  under QEMU; the new remote job must pass before publication.
-- GitHub Release creation is idempotent and uses checked-in release notes after
-  successful package/container publication. Historical backfill remains manual.
-- AUR recipe/metadata are supplied, but Arch chroot testing and maintainer
-  publication remain outstanding.
-- The full captioned notebook/runtime MP4 and its release attachment remain
-  outstanding. Future-tag README images require post-publication verification.
-
-Local verification: 348 host tests (four skips), schema validation, fresh builds,
-Twine, and artifact license checks pass. No new release/tag was published.
-See [issue-by-issue status](issue-fix-status.md) before closing issues.
+- Stable publication requires the host matrix, verified wheel and sdist,
+  ARM64 manager smoke under QEMU, and native Docker integration.
+- Arch chroot and AUR maintainer verification remain open. No runtime
+  walkthrough video is included.
+- Judge and Contestant Cloud behavior was checked against pinned contracts and
+  disposable fixtures. Live staging verification remains open.
