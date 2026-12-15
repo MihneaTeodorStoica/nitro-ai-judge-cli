@@ -30,13 +30,15 @@ Progress = Callable[[str, str], Awaitable[None]]
 DockerEvent = Callable[[dict[str, Any]], Awaitable[None]]
 LABEL_PREFIX = "org.nitro-ai.naij.play"
 SHARED_NETWORK = "naij-play"
+COLAB_ACCOUNT_VOLUME = "naij-play-colab-account"
+COLAB_ACCOUNT_PATH = "/home/jovyan/.config/jupyterlab-colab"
 JUPYTER_CONFIG_DIR = "/etc/naij-jupyter"
 JUPYTER_CONFIG_PATH = f"{JUPYTER_CONFIG_DIR}:/etc/jupyter"
 PULL_PROGRESS_INTERVAL = 1
-# Runtime 1.1.0: the notebook and proxy share the same locked ML packages.
+# Runtime 1.3.0: Python 3.12 with JupyterLab Colab in the notebook.
 FALLBACK_IMAGES = (
-    "ghcr.io/mihneateodorstoica/nitro-contestant-notebook@sha256:4005e2eb87436b69e85b5a5ea6e8751924cd65a124af46f847e2cc63b4f9b76d",
-    "ghcr.io/mihneateodorstoica/nitro-submission-proxy@sha256:841c524880f298ee92a18c8e508765127727b7302385552e0157e59dbf22ce51",
+    "ghcr.io/mihneateodorstoica/nitro-contestant-notebook@sha256:8122d5405a393a2b7ff8802e54c7077dd9c6ff546102aa000cc8c1860b74a8fa",
+    "ghcr.io/mihneateodorstoica/nitro-submission-proxy@sha256:6525e26f8e605269df87b80a40dabaa11cdf08b168cfeb3fa5c31cb5c73b9597",
 )
 # These earlier pins are recognized only from saved environments.
 V3_0_2_FALLBACK_IMAGES = (
@@ -50,6 +52,10 @@ V3_0_3_FALLBACK_IMAGES = (
 V3_2_0_FALLBACK_IMAGES = (
     "nitroai/iaitc_iaitc-test_notebook@sha256:1ffad6c57a2863448108819a0fdbbd72ecd5ef89c5543707a751cd958417260f",
     "nitroai/iaitc_iaitc-test_judge-proxy@sha256:92a95170cbd9d886d28a790496daabd86bf8e979f2d662fdf6968e5bfd36741a",
+)
+V3_2_1_FALLBACK_IMAGES = (
+    "ghcr.io/mihneateodorstoica/nitro-contestant-notebook@sha256:4005e2eb87436b69e85b5a5ea6e8751924cd65a124af46f847e2cc63b4f9b76d",
+    "ghcr.io/mihneateodorstoica/nitro-submission-proxy@sha256:841c524880f298ee92a18c8e508765127727b7302385552e0157e59dbf22ce51",
 )
 S3_PROXY_CONFIG_ERROR = (
     "Missing required environment variables: S3_URL, S3_BUCKET, S3_ACCESS_KEY_ID"
@@ -302,6 +308,7 @@ class DockerBackend:
                 V3_0_2_FALLBACK_IMAGES[index],
                 V3_0_3_FALLBACK_IMAGES[index],
                 V3_2_0_FALLBACK_IMAGES[index],
+                V3_2_1_FALLBACK_IMAGES[index],
             )
             candidates = [primary[index], legacy[index]]
             if saved:
@@ -455,6 +462,50 @@ class DockerBackend:
         command.append(name)
         await self.run(command, timeout=30)
 
+    async def _prepare_colab_account(self) -> None:
+        await self._create_volume(
+            COLAB_ACCOUNT_VOLUME,
+            {
+                f"{LABEL_PREFIX}.owner": MANAGER_IDENTITY,
+                f"{LABEL_PREFIX}.role": "colab-account",
+                f"{LABEL_PREFIX}.schema": "1",
+            },
+        )
+        # The extension requires the notebook UID and mode 0700. Never traverse
+        # files in this shared directory or copy a workspace's credentials.
+        await self.run(
+            [
+                "docker", "run", "--rm", "--network", "none", "--user", "0:0",
+                "--mount", f"type=volume,source={COLAB_ACCOUNT_VOLUME},target=/account,volume-nocopy",
+                "--entrypoint", "/bin/sh", self.manager_image, "-c",
+                "chmod 700 /account && chown 1000:100 /account",
+            ],
+            timeout=60,
+        )
+
+    async def _prepare_notebook_config(self, image: str, workspace: str) -> None:
+        # Seed the home volume from its own image before attaching the nested
+        # account volume. Otherwise the engine creates .config as root.
+        await self.run(
+            [
+                "docker", "run", "--rm", "--pull", "never", "--network", "none",
+                "--user", "1000:100", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges",
+                "-v", f"{workspace}:/home/jovyan", "--entrypoint", "/bin/mkdir",
+                image, "-p", "/home/jovyan/.config",
+            ],
+            timeout=60,
+        )
+
+    @staticmethod
+    def _colab_mount() -> dict[str, Any]:
+        return {
+            "type": "volume",
+            "source": COLAB_ACCOUNT_VOLUME,
+            "target": COLAB_ACCOUNT_PATH,
+            "volume": {"nocopy": True},
+        }
+
     async def _write_volume_file(
         self,
         volume: str,
@@ -520,6 +571,7 @@ class DockerBackend:
             "volumes": [
                 f"{workspace_name}:/home/jovyan",
                 f"{names['config']}:{JUPYTER_CONFIG_DIR}:ro",
+                self._colab_mount(),
             ],
             "environment": {
                 "JUPYTER_CONFIG_PATH": JUPYTER_CONFIG_PATH,
@@ -577,10 +629,11 @@ class DockerBackend:
                 workspace_name: {"external": True, "name": workspace_name},
                 names["secret"]: {"external": True, "name": names["secret"]},
                 names["config"]: {"external": True, "name": names["config"]},
+                COLAB_ACCOUNT_VOLUME: {"external": True, "name": COLAB_ACCOUNT_VOLUME},
             },
         }
 
-    def _migrate_jupyter_config_mount(
+    async def _migrate_notebook_mounts(
         self, org: str, competition: str
     ) -> dict[str, Any] | None:
         path = self.compose_path(org, competition)
@@ -588,13 +641,24 @@ class DockerBackend:
             compose = json.load(stream)
         notebook = compose["services"]["jupyter-server"]
         old_mount = f"{self.names(org, competition)['config']}:/home/jovyan/.jupyter:ro"
-        if old_mount not in notebook["volumes"]:
+        mounts = notebook["volumes"]
+        account = self._colab_mount()
+        if old_mount not in mounts and account in mounts:
             return None
         original = copy.deepcopy(compose)
-        notebook["volumes"][notebook["volumes"].index(old_mount)] = (
-            f"{self.names(org, competition)['config']}:{JUPYTER_CONFIG_DIR}:ro"
-        )
-        notebook["environment"]["JUPYTER_CONFIG_PATH"] = JUPYTER_CONFIG_PATH
+        if old_mount in mounts:
+            mounts[mounts.index(old_mount)] = (
+                f"{self.names(org, competition)['config']}:{JUPYTER_CONFIG_DIR}:ro"
+            )
+            notebook["environment"]["JUPYTER_CONFIG_PATH"] = JUPYTER_CONFIG_PATH
+        if account not in mounts:
+            await self._prepare_notebook_config(
+                notebook["image"], notebook["labels"][f"{LABEL_PREFIX}.workspace"]
+            )
+            mounts.append(account)
+            compose["volumes"][COLAB_ACCOUNT_VOLUME] = {
+                "external": True, "name": COLAB_ACCOUNT_VOLUME
+            }
         self._atomic_compose(path, compose)
         return original
 
@@ -1150,6 +1214,10 @@ class DockerBackend:
                 await self._write_volume_file(
                     names["config"], "migrated", b"", config_labels, mode=0o644
                 )
+                await self._prepare_colab_account()
+                await self._prepare_notebook_config(
+                    resolved_images[0], legacy_context["workspace"]
+                )
                 compose = self._compose(
                     org,
                     competition,
@@ -1224,11 +1292,10 @@ class DockerBackend:
             )
         if action in {"start", "stop", "restart"}:
             await progress("applying", f"{action.capitalize()}ing competition services")
-            original_compose = (
-                self._migrate_jupyter_config_mount(org, competition)
-                if action != "stop"
-                else None
-            )
+            original_compose = None
+            if action != "stop":
+                await self._prepare_colab_account()
+                original_compose = await self._migrate_notebook_mounts(org, competition)
             command = (
                 self.compose_command(org, competition, "up", "-d", "--force-recreate")
                 if original_compose is not None

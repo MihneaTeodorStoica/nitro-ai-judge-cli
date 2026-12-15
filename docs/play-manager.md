@@ -108,6 +108,26 @@ GPU auto-detection, explicit require/disable modes, pull policies, proxy
 environment variables, service capabilities, timeouts, and `/home/jovyan`
 persistence remain part of the competition contract.
 
+## Colab account storage
+
+The Python 3.12 fallback notebook includes [JupyterLab Colab 0.2.0](https://github.com/MihneaTeodorStoica/jupyterlab-colab).
+Contest-specific images keep their own package sets. Play mounts the same
+`naij-play-colab-account` volume at `/home/jovyan/.config/jupyterlab-colab`
+in every notebook, never in the submission proxy. The directory starts empty.
+Play does not import desktop or workspace credentials. Runtime assignments,
+sync history and files stay in each workspace.
+
+**Trust every notebook that uses this manager.** Code in any of them can read,
+replace or remove the Google credential in the shared directory. Deleting a
+contest workspace does not erase it. To clear it, remove the Play containers
+that use the volume, then remove `naij-play-colab-account` with the container
+engine. The next notebook gets a new empty volume.
+
+The extension requires standard Jupyter authentication on localhost, a
+desktop browser and network access to Google. The isolated Nitro OAuth server
+does not satisfy those conditions. Installing the package and sharing storage
+does not enable Google sign-in or remote execution inside Play.
+
 ## Operations and API
 
 The checked-in [OpenAPI 3.1 contract](play-manager.openapi.json) is served at

@@ -271,10 +271,12 @@ class PlayCommandTests(unittest.TestCase):
         container_exists.assert_not_called()
         compose_action.assert_not_called()
 
-        for exists in (False, True):
+        for runtime, exists in (("docker", False), ("docker", True), ("podman", False), ("podman", True)):
+            config = {"port": 51123, "container_runtime": runtime}
             with (
-                self.subTest(container_exists=exists),
-                patch.object(play, "load_manager_config", return_value={"port": 51123}),
+                self.subTest(runtime=runtime, container_exists=exists),
+                patch.object(play, "load_manager_config", return_value=config),
+                patch.object(play_manager_lifecycle, "load_manager_config", return_value=config),
                 patch.object(
                     play_manager_lifecycle,
                     "run_process",
@@ -285,8 +287,12 @@ class PlayCommandTests(unittest.TestCase):
                 redirect_stdout(io.StringIO()),
             ):
                 self.assertEqual(play.cmd_manager(args), 0)
-            self.assertEqual(
-                process.call_args.args[0][-4:], ["ps", "--all", "--quiet", "manager"]
+            process.assert_called_once_with(
+                [
+                    runtime, "ps", "--all", "--quiet",
+                    "--filter", "label=com.docker.compose.project=naij-play-manager",
+                    "--filter", "label=com.docker.compose.service=manager",
+                ]
             )
             if exists:
                 compose_action.assert_called_once_with("start")

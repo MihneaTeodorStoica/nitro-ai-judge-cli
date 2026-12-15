@@ -213,6 +213,32 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         self.tempdir.cleanup()
 
+    async def test_only_notebooks_share_the_colab_account_across_contests(self) -> None:
+        shared = "naij-play-colab-account"
+        for contest, images in (("primary", None), ("fallback", FALLBACK_IMAGES)):
+            compose = self.backend._compose(
+                "org", contest, gpu=None, pull_policy="never", images=images
+            )
+            notebook = compose["services"]["jupyter-server"]
+            self.assertIn(
+                {
+                    "type": "volume", "source": shared,
+                    "target": "/home/jovyan/.config/jupyterlab-colab",
+                    "volume": {"nocopy": True},
+                },
+                notebook["volumes"],
+            )
+            self.assertTrue(compose["volumes"][shared]["external"])
+            self.assertIn(f"naij-play-org-{contest}-workspace:/home/jovyan", notebook["volumes"])
+            self.assertNotIn(shared, json.dumps(compose["services"]["submission-proxy"]))
+
+    async def test_colab_account_refuses_foreign_volume_before_permissions_change(self) -> None:
+        self.backend._volume_details = AsyncMock(return_value={"Labels": {}})
+        self.backend.run = AsyncMock()
+        with self.assertRaisesRegex(WireError, "naij-play-colab-account"):
+            await self.backend._prepare_colab_account()
+        self.backend.run.assert_not_awaited()
+
     async def test_managed_volumes_require_every_expected_label(self) -> None:
         labels = self.backend.labels("org", "contest", "secret", workspace="workspace")
         self.backend._volume_details = AsyncMock(
@@ -370,6 +396,10 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
             "naij-play-org-contest-jupyter-config:/home/jovyan/.jupyter:ro"
         )
         notebook["environment"].pop("JUPYTER_CONFIG_PATH")
+        notebook["volumes"].pop()
+        del compose["volumes"]["naij-play-colab-account"]
+        self.backend._prepare_colab_account = AsyncMock()
+        self.backend._prepare_notebook_config = AsyncMock()
         self.backend._atomic_compose(
             self.backend.compose_path("org", "contest"), compose
         )
@@ -386,6 +416,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         ) as stream:
             failed_notebook = json.load(stream)["services"]["jupyter-server"]
         self.assertNotIn("JUPYTER_CONFIG_PATH", failed_notebook["environment"])
+        self.assertNotIn("naij-play-colab-account", json.dumps(failed_notebook))
         self.assertIn(
             "naij-play-org-contest-jupyter-config:/home/jovyan/.jupyter:ro",
             failed_notebook["volumes"],
@@ -406,6 +437,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
             "naij-play-org-contest-jupyter-config:/etc/naij-jupyter:ro",
             notebook["volumes"],
         )
+        self.assertIn("naij-play-colab-account", json.dumps(notebook["volumes"]))
         self.backend.run.assert_awaited_once_with(
             self.backend.compose_command(
                 "org", "contest", "up", "-d", "--force-recreate"

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nitro-ai-judge-cli"
-version = "3.2.1"
+version = "3.3.0"
 description = "CLI client for judge.nitro-ai.org"
 dynamic = ["readme"]
 license = "MIT AND OFL-1.1"

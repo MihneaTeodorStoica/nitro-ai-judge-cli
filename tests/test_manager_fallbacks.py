@@ -13,6 +13,7 @@ try:
         V3_0_2_FALLBACK_IMAGES,
         V3_0_3_FALLBACK_IMAGES,
         V3_2_0_FALLBACK_IMAGES,
+        V3_2_1_FALLBACK_IMAGES,
     )
     from nitro_ai_judge_cli.play_protocol import WireError
 except ModuleNotFoundError:
@@ -21,6 +22,7 @@ except ModuleNotFoundError:
     V3_0_2_FALLBACK_IMAGES = ()
     V3_0_3_FALLBACK_IMAGES = ()
     V3_2_0_FALLBACK_IMAGES = ()
+    V3_2_1_FALLBACK_IMAGES = ()
     WireError = Exception
 
 
@@ -28,6 +30,7 @@ PREVIOUS_FALLBACK_PAIRS = (
     V3_0_2_FALLBACK_IMAGES,
     V3_0_3_FALLBACK_IMAGES,
     V3_2_0_FALLBACK_IMAGES,
+    V3_2_1_FALLBACK_IMAGES,
 )
 
 
@@ -331,7 +334,9 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
                 (1, "", "") if command[:2] == ["docker", "inspect"] else (0, "", "")
             )
         )
-        self.backend._volume_details = AsyncMock(return_value={"Name": "legacy-workspace"})
+        self.backend._volume_details = AsyncMock(
+            side_effect=lambda name: {"Name": name} if name == "legacy-workspace" else None
+        )
         self.backend._image_present = AsyncMock(return_value=True)
         self.backend._pull_image = AsyncMock()
         self.backend._write_volume_file = AsyncMock()
@@ -355,13 +360,12 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
                     (notebook["image"], compose["services"]["submission-proxy"]["image"]),
                     legacy,
                 )
-                self.assertEqual(
+                self.assertIn("legacy-workspace:/home/jovyan", notebook["volumes"])
+                self.assertIn(
+                    "naij-play-org-contest-jupyter-config:/etc/naij-jupyter:ro",
                     notebook["volumes"],
-                    [
-                        "legacy-workspace:/home/jovyan",
-                        "naij-play-org-contest-jupyter-config:/etc/naij-jupyter:ro",
-                    ],
                 )
+                self.assertIn(self.backend._colab_mount(), notebook["volumes"])
         self.backend._pull_image.assert_not_awaited()
 
     async def test_start_and_restart_preserve_saved_fallbacks(self) -> None:

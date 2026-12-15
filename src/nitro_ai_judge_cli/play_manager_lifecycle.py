@@ -516,9 +516,18 @@ def manager_status() -> dict[str, Any]:
 
 
 def manager_container_exists() -> bool:
-    return bool(
-        run_process(_compose_command("ps", "--all", "--quiet", "manager")).stdout.strip()
+    # podman-compose ps accepts neither --all nor a service name. Both
+    # engines expose Compose's project and service labels, even when stopped.
+    config = load_manager_config() or {}
+    runtime = str(config.get("container_runtime") or "docker")
+    result = run_process(
+        [
+            runtime, "ps", "--all", "--quiet",
+            "--filter", f"label=com.docker.compose.project={MANAGER_PROJECT}",
+            "--filter", "label=com.docker.compose.service=manager",
+        ]
     )
+    return bool(result.stdout.strip())
 
 
 def manager_compose_action(action: str) -> None:
