@@ -61,7 +61,8 @@ class ColabTests(unittest.IsolatedAsyncioTestCase):
             path = Path(backend.compose_path('org', 'contest'))
             backend._atomic_compose(str(path), compose)
             backend._write_volume_file = AsyncMock()
-            self.assertEqual(await backend._migrate_notebook_mounts('org', 'contest'), compose)
+            backend._gpu_mode = AsyncMock(return_value=None)
+            self.assertEqual(await backend._refresh_notebook('org', 'contest'), compose)
             updated = json.loads(path.read_text())['services']['jupyter-server']
             self.assertEqual(updated['volumes'], notebook['volumes'] + masks)
             self.assertEqual({m['target'] for m in masks}, {
@@ -69,6 +70,6 @@ class ColabTests(unittest.IsolatedAsyncioTestCase):
                 '/opt/conda/share/jupyter/labextensions/jupyterlab-colab',
             })
             self.assertTrue(all(m['read_only'] and m['volume']['nocopy'] for m in masks))
-            self.assertIsNone(await backend._migrate_notebook_mounts('org', 'contest'))
+            self.assertIsNone(await backend._refresh_notebook('org', 'contest'))
             official = backend._compose('org', 'contest', gpu=None, pull_policy='never')
             self.assertEqual(official['services']['jupyter-server']['volumes'], notebook['volumes'])

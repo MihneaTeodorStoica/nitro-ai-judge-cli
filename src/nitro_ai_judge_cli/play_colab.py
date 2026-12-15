@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import re
@@ -18,6 +19,7 @@ from .manager.backend import (
     COLAB_ACCOUNT_LABELS, COLAB_ACCOUNT_PATH, COLAB_ACCOUNT_VOLUME, FALLBACK_IMAGES,
     DockerBackend,
 )
+from .manager.gpu import detect_gpu, gpu_run_args
 from .play_manager_client import ACTIVE_OPERATION_STATUSES
 from .play_manager_lifecycle import load_manager_config, resolve_docker_endpoint, run_process
 
@@ -127,7 +129,9 @@ def _session(runtime: str, container: str) -> None:
                 run_process([runtime, 'stop', '-t', '15', container], check=False, timeout=30)
 
 
-def open_colab(org: str, competition: str, snapshot: dict, *, yes: bool) -> int:
+def open_colab(
+    org: str, competition: str, snapshot: dict, *, yes: bool, gpu: bool | None = None,
+) -> int:
     reference = f'{org}/{competition}'
     workspace = snapshot.get('workspace')
     if not workspace:
@@ -149,16 +153,25 @@ def open_colab(org: str, competition: str, snapshot: dict, *, yes: bool) -> int:
             raise RuntimeError('Opening Colab non-interactively requires --yes')
         if input('Open this trusted workspace in Colab? [y/N] ').strip().lower() != 'y':
             return 1
+    image = FALLBACK_IMAGES[0]
+    if run_process([runtime, 'image', 'inspect', image], check=False).returncode:
+        run_process([runtime, 'pull', image], timeout=None)
+    mode = asyncio.run(detect_gpu(
+        DockerBackend.run, image, gpu, runtime=runtime, manager_image=config['image'],
+        allow_unlabeled=not config.get('gpu_require_labels'),
+    ))
+    print(f'Local notebook: NVIDIA GPU ({mode})' if mode else 'Local notebook: CPU')
     bootstrap = Path(__file__).with_name('_colab_server.py').read_text(encoding='utf-8')
     tmpfs_options = 'ro,notmpcopyup' if runtime == 'podman' else 'ro'
     container = run_process([
-        runtime, 'create', '--rm', '-i', '--pull=missing', '--log-driver=none',
+        runtime, 'create', '--rm', '-i', '--pull=never', '--log-driver=none',
+        *gpu_run_args(mode),
         '--name', f'{DockerBackend.names(org, competition)["project"]}-colab',
         '--user', '1000:100', '--cap-drop=ALL', '--security-opt=no-new-privileges',
         '-v', f'{workspace}:/workspace:nocopy',
         '-v', f'{COLAB_ACCOUNT_VOLUME}:{COLAB_ACCOUNT_PATH}:nocopy',
         '--tmpfs', f'/opt/conda/share/jupyter/labextensions/submit-judge-extension:{tmpfs_options}',
-        '--entrypoint', '/opt/conda/bin/python', FALLBACK_IMAGES[0], '-I', '-c', bootstrap,
+        '--entrypoint', '/opt/conda/bin/python', image, '-I', '-c', bootstrap,
     ], timeout=None).stdout.strip()
     try:
         _session(runtime, container)

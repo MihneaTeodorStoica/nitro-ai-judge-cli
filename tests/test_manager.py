@@ -387,6 +387,28 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.backend._rollback_legacy.assert_awaited_once_with(
             "org", "contest", context
         )
+    async def test_saved_notebook_auto_gpu_tracks_device_changes_but_honors_no_gpu(self) -> None:
+        path = self.backend.compose_path("org", "contest")
+        compose = self.backend._compose("org", "contest", gpu=None, pull_policy="never")
+        self.backend._atomic_compose(path, compose)
+        self.backend.run = AsyncMock(return_value=(0, "NVIDIA GPU\n", ""))
+        original = await self.backend._refresh_notebook("org", "contest")
+        self.assertEqual(original, compose)
+        saved = json.loads(Path(path).read_text())
+        notebook = saved["services"]["jupyter-server"]
+        self.assertEqual(notebook["devices"], ["nvidia.com/gpu=all"])
+        self.assertEqual(saved["services"]["submission-proxy"], compose["services"]["submission-proxy"])
+        self.assertIsNone(await self.backend._refresh_notebook("org", "contest"))
+        self.backend.run = AsyncMock(return_value=(125, "", "no driver"))
+        await self.backend._refresh_notebook("org", "contest")
+        self.assertEqual(json.loads(Path(path).read_text()), compose)
+
+        compose["services"]["jupyter-server"]["x-naij-gpu"] = False
+        self.backend._atomic_compose(path, compose)
+        self.backend.run.reset_mock()
+        self.assertIsNone(await self.backend._refresh_notebook("org", "contest"))
+        self.backend.run.assert_not_awaited()
+
     async def test_start_retries_read_only_jupyter_home_mount_migration(self) -> None:
         compose = self.backend._compose(
             "org", "contest", gpu=None, pull_policy="never"
@@ -400,6 +422,7 @@ class ManagerBackendSafetyTests(unittest.IsolatedAsyncioTestCase):
         del compose["volumes"]["naij-play-colab-account"]
         self.backend._prepare_colab_account = AsyncMock()
         self.backend._prepare_notebook_config = AsyncMock()
+        self.backend._gpu_mode = AsyncMock(return_value=None)
         self.backend._atomic_compose(
             self.backend.compose_path("org", "contest"), compose
         )

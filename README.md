@@ -345,8 +345,11 @@ Lifecycle behavior:
   interactive use. Automation must pass `--force`.
 - `logs` is redacted before it leaves the manager; `logs --follow` streams it.
 - `cancel` requests cancellation of the latest queued or running operation.
-- `play` and `recreate` probe NVIDIA access through CDI first and Docker GPU
-  requests second. `--gpu` requires usable access; `--no-gpu` skips detection.
+- Play automatically uses available NVIDIA GPUs for contest, fallback and
+  local Colab notebooks. `--gpu` requires access; `--no-gpu` skips detection.
+  On confirmed SELinux device denial, Play can disable labeling for the GPU
+  notebook only. To [require labels](docs/play-manager.md#gpu-notebooks),
+  run `NAIJ_GPU_ALLOW_UNLABELED=0 naij play manager update --yes`.
   `--pull always|missing|never` retains Compose-style policy.
 - `--open` opens Jupyter after a successful `play` or `recreate`; commands do
   not open a browser by default.
@@ -578,7 +581,7 @@ python3 -m twine check dist/*
 docker build -f manager/Dockerfile -t naij-play-manager:dev .
 NAIJ_DOCKER_INTEGRATION=1 NAIJ_PLAY_MANAGER_IMAGE=naij-play-manager:dev \
   python3 -m unittest discover -s tests/integration -v
-git tag v3.3.1
+git tag v3.3.2
 git push origin main --tags
 ```
 

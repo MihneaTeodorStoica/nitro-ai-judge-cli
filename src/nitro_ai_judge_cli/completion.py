@@ -86,7 +86,7 @@ PLAY_OPTION_GROUPS = {
     "ps": (("--json",), *_PLAY_SCOPED_OPTIONS),
     "cancel": _PLAY_SCOPED_OPTIONS,
     "open": _PLAY_SCOPED_OPTIONS,
-    "colab": _PLAY_SCOPED_OPTIONS,
+    "colab": (("--gpu", "--no-gpu"), *_PLAY_SCOPED_OPTIONS),
     "ls": (("--json",), ("--help",)),
     "operations": (
         ("--limit",), ("--offset",), ("--competition",), ("--status",),

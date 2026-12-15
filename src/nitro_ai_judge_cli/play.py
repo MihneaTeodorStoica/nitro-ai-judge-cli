@@ -647,7 +647,7 @@ def cmd_play(args: argparse.Namespace) -> int:
         if action == "colab":
             from .play_colab import open_colab
 
-            return open_colab(org, competition, client.competition(org, competition), yes=yes)
+            return open_colab(org, competition, client.competition(org, competition), yes=yes, gpu=args.gpu)
         if action == "open":
             value = client.open_info(org, competition)
             url = str(value["jupyter_url"])
@@ -750,11 +750,15 @@ def _competition_argument(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _runtime_options(parser: argparse.ArgumentParser) -> None:
+def _gpu_options(parser: argparse.ArgumentParser) -> None:
     gpu = parser.add_mutually_exclusive_group()
     gpu.add_argument("--gpu", dest="gpu", action="store_true", help="Require GPU access")
     gpu.add_argument("--no-gpu", dest="gpu", action="store_false", help="Disable GPU access")
     parser.set_defaults(gpu=None)
+
+
+def _runtime_options(parser: argparse.ArgumentParser) -> None:
+    _gpu_options(parser)
     parser.add_argument("--pull", choices=("always", "missing", "never"), default="missing")
     parser.add_argument("--wait-timeout", type=positive_seconds, default=PLAY_WAIT_TIMEOUT)
     completion = parser.add_mutually_exclusive_group()
@@ -792,6 +796,8 @@ def populate_play_actions(actions: argparse._SubParsersAction) -> None:
     ):
         command = actions.add_parser(name, help=help_text)
         _competition_argument(command)
+        if name == "colab":
+            _gpu_options(command)
         if name in {"start", "stop", "restart", "delete-container", "delete-image"}:
             command.add_argument("--detach", action="store_true", help="Queue without waiting")
     actions.add_parser("ls", help="List all managed competition environments")

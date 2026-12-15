@@ -23,7 +23,7 @@ from ..play_protocol import (
     WorkspaceState,
     competition_key,
 )
-from .gpu import DRIVER_CAPABILITIES, GPU_LABEL_OPT_IN, GpuMode, detect_gpu, gpu_service_options
+from .gpu import DRIVER_CAPABILITIES, GPU_LABEL_ENV, GpuMode, detect_gpu, gpu_service_options
 
 
 Progress = Callable[[str, str], Awaitable[None]]
@@ -98,8 +98,8 @@ class DockerBackend:
         self.shared_network = os.environ.get("NAIJ_MANAGER_NETWORK", SHARED_NETWORK)
         os.makedirs(projects_dir, mode=0o700, exist_ok=True)
 
+    @staticmethod
     async def run(
-        self,
         command: list[str],
         *,
         check: bool = True,
@@ -554,8 +554,20 @@ class DockerBackend:
 
     async def _gpu_mode(self, image: str, requested: bool | None) -> GpuMode | None:
         return await detect_gpu(
-            self.run, image, requested, allow_unlabeled=os.environ.get(GPU_LABEL_OPT_IN) == "1"
+            self.run, image, requested, manager_image=self.manager_image,
+            allow_unlabeled=os.environ.get(GPU_LABEL_ENV, "1") == "1",
         )
+
+    @staticmethod
+    def _set_notebook_gpu(notebook: dict[str, Any], mode: GpuMode | None) -> None:
+        # These fields belong to the generated notebook's GPU configuration.
+        for key in ("devices", "deploy", "security_opt"):
+            notebook.pop(key, None)
+        if mode is None:
+            notebook["environment"].pop("NVIDIA_DRIVER_CAPABILITIES", None)
+        else:
+            notebook.update(gpu_service_options(mode))
+            notebook["environment"]["NVIDIA_DRIVER_CAPABILITIES"] = DRIVER_CAPABILITIES
 
     def _compose(
         self,
@@ -606,9 +618,7 @@ class DockerBackend:
             },
             "labels": {**common_labels, f"{LABEL_PREFIX}.role": "jupyter"},
         }
-        if gpu is not None:
-            notebook_service.update(gpu_service_options(gpu))
-            notebook_service["environment"]["NVIDIA_DRIVER_CAPABILITIES"] = DRIVER_CAPABILITIES
+        self._set_notebook_gpu(notebook_service, gpu)
         return {
             "name": names["project"],
             "services": {
@@ -651,7 +661,7 @@ class DockerBackend:
             },
         }
 
-    async def _migrate_notebook_mounts(
+    async def _refresh_notebook(
         self, org: str, competition: str
     ) -> dict[str, Any] | None:
         path = self.compose_path(org, competition)
@@ -665,9 +675,12 @@ class DockerBackend:
             mask for mask in self._colab_masks(notebook["image"], self.names(org, competition)["config"])
             if mask not in mounts
         ]
-        if old_mount not in mounts and account in mounts and not masks:
-            return None
+        requested = notebook.get("x-naij-gpu")
+        gpu = await self._gpu_mode(notebook["image"], requested)
         original = copy.deepcopy(compose)
+        self._set_notebook_gpu(notebook, gpu)
+        if old_mount not in mounts and account in mounts and not masks and original == compose:
+            return None
         if masks:
             mounts.extend(masks)
             await self._write_notebook_config(
@@ -1255,6 +1268,8 @@ class DockerBackend:
                     workspace_name=str(legacy_context["workspace"]),
                     images=resolved_images,
                 )
+                if options.get("gpu") is not None:
+                    compose["services"]["jupyter-server"]["x-naij-gpu"] = options["gpu"]
                 self._atomic_compose(compose_path, compose)
                 await progress("applying", "Starting competition services")
                 command = self.compose_command(org, competition, "up", "-d", "--remove-orphans")
@@ -1324,7 +1339,7 @@ class DockerBackend:
             original_compose = None
             if action != "stop":
                 await self._prepare_colab_account()
-                original_compose = await self._migrate_notebook_mounts(org, competition)
+                original_compose = await self._refresh_notebook(org, competition)
             command = (
                 self.compose_command(org, competition, "up", "-d", "--force-recreate")
                 if original_compose is not None

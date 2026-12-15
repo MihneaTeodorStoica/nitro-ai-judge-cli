@@ -31,21 +31,27 @@ and remote access enabled. The notebook image's entrypoint remains unchanged.
 
 ## GPU notebooks
 
-Play and Recreate probe the selected notebook image through NVIDIA CDI
-(`nvidia.com/gpu=all`) or Docker device requests. If a probe succeeds, the
-manager starts the notebook with the same device access, including
-`nvidia-smi` support. `--gpu` rejects a launch without working NVIDIA access;
-`--no-gpu` skips both probes. Recreate an existing environment to change its
-GPU settings without deleting its workspace.
+Play probes the selected image as the notebook user through NVIDIA CDI
+(`nvidia.com/gpu=all`), then Docker GPU requests. Contest, fallback and
+local Colab notebooks use the GPU when available and CPU otherwise. This
+does not select a remote Google accelerator or install ML packages.
 
-On an SELinux host, prefer configuring device access in host policy. If CDI
-reports `Insufficient Permissions` and you trust the notebook image, you can
-explicitly allow a per-container SELinux exception:
-`NAIJ_GPU_ALLOW_UNLABELED=1 naij play manager update --yes`. This only
-disables labeling for a GPU notebook after both normal probes fail and the
-CDI probe succeeds without the label. It does not change host policy, the
-proxy, or CPU notebooks. Set the variable to `0` on manager update to remove
-the opt-in, then recreate the notebook.
+`--gpu` requires access and `--no-gpu` skips detection. Start and restart
+check again, preserving explicit settings saved by Play or Recreate since
+3.3.2. If the device settings change, Play recreates containers and keeps
+workspace files. Older saved notebooks default to automatic selection.
+
+**SELinux:** If normal probes fail and NVML reports insufficient permissions,
+Play checks that the manager image has the same denial and that disabling
+labeling fixes it. Only if the notebook also succeeds does Play start it
+with `label=disable`. This reduces isolation for that GPU notebook, never
+changes host policy, and does not apply to submission proxies or CPU notebooks.
+
+To require SELinux labels, run
+`NAIJ_GPU_ALLOW_UNLABELED=0 naij play manager update --yes` and restart the
+notebooks. Use `1` to restore automatic selection. Older versions could not
+distinguish an explicit `0` from their default. Set `0` again when upgrading
+if you need strict labeling. The new manager remembers the choice.
 
 ## Host state and manager state
 

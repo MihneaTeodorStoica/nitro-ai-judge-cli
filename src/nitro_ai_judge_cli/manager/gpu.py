@@ -11,7 +11,17 @@ from ..play_protocol import ErrorType, WireError
 GpuMode = Literal["cdi", "docker", "cdi-unlabeled"]
 CDI_DEVICE = "nvidia.com/gpu=all"
 DRIVER_CAPABILITIES = "compute,utility"
-GPU_LABEL_OPT_IN = "NAIJ_GPU_ALLOW_UNLABELED"
+GPU_LABEL_ENV = "NAIJ_GPU_ALLOW_UNLABELED"
+NVML_DENIED = "failed to initialize nvml: insufficient permissions"
+
+
+def gpu_run_args(mode: GpuMode | None) -> list[str]:
+    if mode is None:
+        return []
+    args = ["--gpus", "all"] if mode == "docker" else ["--device", CDI_DEVICE]
+    if mode == "cdi-unlabeled":
+        args += ["--security-opt", "label=disable"]
+    return [*args, "--env", f"NVIDIA_DRIVER_CAPABILITIES={DRIVER_CAPABILITIES}"]
 
 
 def gpu_service_options(mode: GpuMode) -> dict[str, Any]:
@@ -32,25 +42,31 @@ async def detect_gpu(
     image: str,
     requested: bool | None,
     *,
-    allow_unlabeled: bool = False,
+    manager_image: str,
+    runtime: str = "docker",
+    allow_unlabeled: bool = True,
 ) -> GpuMode | None:
     if requested is False:
         return None
 
-    async def probe(mode: GpuMode) -> tuple[bool, str]:
-        device_args = ["--gpus", "all"] if mode == "docker" else ["--device", CDI_DEVICE]
-        if mode == "cdi-unlabeled":
-            device_args += ["--security-opt", "label=disable"]
+    async def probe(mode: GpuMode, target: str = image) -> tuple[bool, str]:
         code, stdout, stderr = await run(
             [
-                "docker", "run", "--rm", "--pull", "never", "--network", "none",
-                *device_args, "--env", f"NVIDIA_DRIVER_CAPABILITIES={DRIVER_CAPABILITIES}",
-                "--entrypoint", "nvidia-smi", image, "--query-gpu=name", "--format=csv,noheader",
+                runtime, "run", "--rm", "--pull", "never", "--network", "none",
+                "--user", "1000:100", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                *gpu_run_args(mode),
+                "--entrypoint", "nvidia-smi", target, "--query-gpu=name", "--format=csv,noheader",
             ],
             check=False, timeout=15,
         )
-        reason = ((stderr or stdout).strip().splitlines() or ["no device reported"])[-1]
-        return code == 0 and bool(stdout.strip()), reason
+        if code == 0 and stdout.strip():
+            return True, ""
+        # Podman can write unrelated warnings to stderr while NVML uses stdout.
+        lines = (stdout + "\n" + stderr).strip().splitlines()
+        for line in lines:
+            if line.strip().lower() == NVML_DENIED:
+                return False, NVML_DENIED
+        return False, lines[-1] if lines else "no device reported"
 
     cdi_ok, cdi_error = await probe("cdi")
     if cdi_ok:
@@ -59,14 +75,18 @@ async def detect_gpu(
     if docker_ok:
         return "docker"
 
-    denied = "insufficient permissions" in cdi_error.lower()
+    denied = cdi_error == NVML_DENIED
     if denied and allow_unlabeled:
-        unlabeled_ok, cdi_error = await probe("cdi-unlabeled")
-        if unlabeled_ok:
-            return "cdi-unlabeled"
+        # Never let an untrusted notebook's output alone relax its isolation.
+        # Confirm both the denial and its remedy with the local manager image.
+        _, control_error = await probe("cdi", manager_image)
+        if control_error == NVML_DENIED and (await probe("cdi-unlabeled", manager_image))[0]:
+            unlabeled_ok, cdi_error = await probe("cdi-unlabeled")
+            if unlabeled_ok:
+                return "cdi-unlabeled"
     if requested:
         guidance = (
-            f". Allow device access in the host policy or explicitly set {GPU_LABEL_OPT_IN}=1 "
+            f". Allow device access in the host policy or set {GPU_LABEL_ENV}=1 "
             "when updating the manager (reduces SELinux isolation for GPU notebooks only)"
             if denied and not allow_unlabeled else ""
         )

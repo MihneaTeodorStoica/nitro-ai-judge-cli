@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from . import __version__
 from .api import normalized_api_base
 from .config import DEFAULT_API_BASE_URL
+from .manager.gpu import GPU_LABEL_ENV
 from .play_manager_client import ManagerClient, ManagerConnectionError
 from .play_protocol import (
     API_VERSION,
@@ -238,8 +239,7 @@ def generate_manager_compose(
         "NAIJ_MANAGER_NETWORK": MANAGER_NETWORK,
         "NAIJ_MANAGER_DOCKER_CONTEXT": endpoint.context,
     }
-    if config.get("gpu_allow_unlabeled") is True:
-        environment["NAIJ_GPU_ALLOW_UNLABELED"] = "1"
+    environment[GPU_LABEL_ENV] = "0" if config.get("gpu_require_labels") else "1"
     secrets_config: dict[str, Any] = {
         "api-token": {"file": paths["token"]},
     }
@@ -452,10 +452,11 @@ def install_manager(
         "docker_context": endpoint.context,
         "docker_host": endpoint.host,
         "container_runtime": endpoint.runtime,
-        "gpu_allow_unlabeled": os.environ.get(
-            "NAIJ_GPU_ALLOW_UNLABELED",
-            "1" if (old_config or {}).get("gpu_allow_unlabeled") is True else "0",
-        ) == "1",
+        # Older installs wrote gpu_allow_unlabeled=False even when no policy
+        # was chosen. Persist the explicit restriction separately from now on.
+        "gpu_require_labels": os.environ.get(
+            GPU_LABEL_ENV, "0" if (old_config or {}).get("gpu_require_labels") else "1",
+        ) != "1",
     }
     compose = generate_manager_compose(config, endpoint)
     image_present = run_process(
