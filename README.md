@@ -358,11 +358,11 @@ Lifecycle behavior:
 - `start` and `restart` keep saved images. Use `naij play recreate ORG/COMPETITION
   --pull always` to refresh an existing environment without deleting its workspace.
   `--pull never` requires cached images and never downloads a replacement.
-- The fallback notebook includes JupyterLab Colab 0.2.0. All Play notebooks
-  share its [account directory](docs/play-manager.md#colab-account-storage),
-  not their workspaces. Only use trusted images and code: each notebook can
-  read or change a saved Google credential. The extension requires a local
-  Jupyter login; the Play proxy does not support Google sign-in.
+- To use Colab, save your work, run `naij play stop ORG/COMP`, then
+  `naij play colab ORG/COMP`. The CLI opens a separate local container with
+  network access and the same workspace. No host Jupyter installation is
+  needed. All Play notebooks can read or change the [shared Google account](docs/play-manager.md#colab-account-storage).
+  Only use trusted images and code. Release Google runtimes before Ctrl+C.
 
 The retired competition `--port`, `--proxy-port`, and `--bind` flags produce
 guidance instead of publishing a container port. Configure the single manager
@@ -578,7 +578,7 @@ python3 -m twine check dist/*
 docker build -f manager/Dockerfile -t naij-play-manager:dev .
 NAIJ_DOCKER_INTEGRATION=1 NAIJ_PLAY_MANAGER_IMAGE=naij-play-manager:dev \
   python3 -m unittest discover -s tests/integration -v
-git tag v3.3.0
+git tag v3.3.1
 git push origin main --tags
 ```
 

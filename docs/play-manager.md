@@ -123,10 +123,27 @@ contest workspace does not erase it. To clear it, remove the Play containers
 that use the volume, then remove `naij-play-colab-account` with the container
 engine. The next notebook gets a new empty volume.
 
-The extension requires standard Jupyter authentication on localhost, a
-desktop browser and network access to Google. The isolated Nitro OAuth server
-does not satisfy those conditions. Installing the package and sharing storage
-does not enable Google sign-in or remote execution inside Play.
+The isolated Nitro OAuth server cannot run the local-only Colab kernel.
+After upgrading, stop and start older fallback notebooks once to remove the
+incompatible launcher. To use Colab, save your work and run:
+
+```sh
+naij play stop ORG/COMP
+naij play colab ORG/COMP
+```
+
+Keep the terminal open. The CLI starts the pinned fallback image separately,
+mounts the stopped workspace at `/workspace`, and opens an authenticated
+loopback JupyterLab in your desktop browser. It doesn't install host packages
+or expose a container port. Select **Python (Google Colab)** and sign in.
+The CLI forwards the Google browser callback to the extension. The saved
+account is shared, but folder and hardware approval remain per workspace.
+
+This container has internet access, not the contest network or submission
+proxy. Only open trusted workspaces when contest rules permit it. Selected
+files can be sent to Google, and remote changes can overwrite local files.
+Don't start the contest notebook concurrently. Release runtimes in Lab
+before pressing Ctrl+C. Then use `naij play start ORG/COMP` to return to Nitro.
 
 ## Operations and API
 

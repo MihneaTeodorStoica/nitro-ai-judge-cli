@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "NAIJ Play Manager API",
-    "version": "3.3.0",
+    "version": "3.3.1",
     "description": "API v1. Every route requires an allowed Host. The CLI uses bearer authentication. Browser mutations require a session, a same-origin Origin header, and CSRF. Dashboard pages and competition proxy traffic are outside this contract."
   },
   "servers": [
@@ -1767,7 +1767,7 @@
           },
           "manager_version": {
             "type": "string",
-            "const": "3.3.0"
+            "const": "3.3.1"
           },
           "api_version": {
             "type": "integer",

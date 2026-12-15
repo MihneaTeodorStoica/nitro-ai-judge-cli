@@ -31,6 +31,11 @@ DockerEvent = Callable[[dict[str, Any]], Awaitable[None]]
 LABEL_PREFIX = "org.nitro-ai.naij.play"
 SHARED_NETWORK = "naij-play"
 COLAB_ACCOUNT_VOLUME = "naij-play-colab-account"
+COLAB_ACCOUNT_LABELS = {
+    f"{LABEL_PREFIX}.owner": MANAGER_IDENTITY,
+    f"{LABEL_PREFIX}.role": "colab-account",
+    f"{LABEL_PREFIX}.schema": "1",
+}
 COLAB_ACCOUNT_PATH = "/home/jovyan/.config/jupyterlab-colab"
 JUPYTER_CONFIG_DIR = "/etc/naij-jupyter"
 JUPYTER_CONFIG_PATH = f"{JUPYTER_CONFIG_DIR}:/etc/jupyter"
@@ -463,14 +468,7 @@ class DockerBackend:
         await self.run(command, timeout=30)
 
     async def _prepare_colab_account(self) -> None:
-        await self._create_volume(
-            COLAB_ACCOUNT_VOLUME,
-            {
-                f"{LABEL_PREFIX}.owner": MANAGER_IDENTITY,
-                f"{LABEL_PREFIX}.role": "colab-account",
-                f"{LABEL_PREFIX}.schema": "1",
-            },
-        )
+        await self._create_volume(COLAB_ACCOUNT_VOLUME, COLAB_ACCOUNT_LABELS)
         # The extension requires the notebook UID and mode 0700. Never traverse
         # files in this shared directory or copy a workspace's credentials.
         await self.run(
@@ -499,6 +497,22 @@ class DockerBackend:
             ],
             timeout=60,
         )
+
+    @staticmethod
+    def _colab_masks(image: str, config: str) -> list[dict[str, Any]]:
+        # The isolated OAuth server cannot run Colab. Cover only the two
+        # discovery directories with an existing, read-only volume containing
+        # neither kernel.json nor package.json. Podman copies files into tmpfs.
+        if image != FALLBACK_IMAGES[0]:
+            return []
+        return [
+            {
+                "type": "volume", "source": config, "read_only": True,
+                "target": f"/opt/conda/share/jupyter/{directory}",
+                "volume": {"nocopy": True},
+            }
+            for directory in ("kernels/google-colab", "labextensions/jupyterlab-colab")
+        ]
 
     @staticmethod
     def _colab_mount() -> dict[str, Any]:
@@ -575,6 +589,7 @@ class DockerBackend:
                 f"{workspace_name}:/home/jovyan",
                 f"{names['config']}:{JUPYTER_CONFIG_DIR}:ro",
                 self._colab_mount(),
+                *self._colab_masks(notebook, names["config"]),
             ],
             "environment": {
                 "JUPYTER_CONFIG_PATH": JUPYTER_CONFIG_PATH,
@@ -646,9 +661,18 @@ class DockerBackend:
         old_mount = f"{self.names(org, competition)['config']}:/home/jovyan/.jupyter:ro"
         mounts = notebook["volumes"]
         account = self._colab_mount()
-        if old_mount not in mounts and account in mounts:
+        masks = [
+            mask for mask in self._colab_masks(notebook["image"], self.names(org, competition)["config"])
+            if mask not in mounts
+        ]
+        if old_mount not in mounts and account in mounts and not masks:
             return None
         original = copy.deepcopy(compose)
+        if masks:
+            mounts.extend(masks)
+            await self._write_notebook_config(
+                org, competition, notebook["labels"][f"{LABEL_PREFIX}.workspace"]
+            )
         if old_mount in mounts:
             mounts[mounts.index(old_mount)] = (
                 f"{self.names(org, competition)['config']}:{JUPYTER_CONFIG_DIR}:ro"
@@ -664,6 +688,22 @@ class DockerBackend:
             }
         self._atomic_compose(path, compose)
         return original
+
+    async def _write_notebook_config(self, org: str, competition: str, workspace: str) -> None:
+        base_path = f"/nitro/competitions/{org}/{competition}/jupyter/"
+        config = (
+            f"c.ServerApp.base_url = {base_path!r}\n"
+            "c.ServerApp.allow_remote_access = True\n"
+            "c.ServerApp.trust_xheaders = True\n"
+            "c.ServerApp.allow_origin = ''\n"
+            "c.IdentityProvider.token = ''\n"
+            "c.ServerApp.jpserver_extensions.update({'jupyterlab_colab': False})\n"
+        )
+        await self._write_volume_file(
+            self.names(org, competition)["config"], "jupyter_server_config.py",
+            config.encode(), self.labels(org, competition, "jupyter-config", workspace=workspace),
+            mode=0o644,
+        )
 
     async def _prepare_legacy(
         self,
@@ -1190,14 +1230,6 @@ class DockerBackend:
                         workspace=str(legacy_context["workspace"]),
                     ),
                 )
-                base_path = f"/nitro/competitions/{org}/{competition}/jupyter/"
-                jupyter_config = (
-                "c.ServerApp.base_url = " + repr(base_path) + "\n"
-                "c.ServerApp.allow_remote_access = True\n"
-                "c.ServerApp.trust_xheaders = True\n"
-                "c.ServerApp.allow_origin = ''\n"
-                "c.IdentityProvider.token = ''\n"
-                ).encode()
                 config_labels = self.labels(
                     org,
                     competition,
@@ -1207,13 +1239,7 @@ class DockerBackend:
                 legacy_context["created_config"] = not bool(
                     await self._volume_details(names["config"])
                 )
-                await self._write_volume_file(
-                    names["config"],
-                    "jupyter_server_config.py",
-                    jupyter_config,
-                    config_labels,
-                    mode=0o644,
-                )
+                await self._write_notebook_config(org, competition, legacy_context["workspace"])
                 await self._write_volume_file(
                     names["config"], "migrated", b"", config_labels, mode=0o644
                 )
