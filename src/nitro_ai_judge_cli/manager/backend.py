@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
+import hmac
+from importlib import resources
+import io
 import json
 import os
 import re
 import secrets
+import tarfile
 import tempfile
 import time
 from typing import Any, Awaitable, Callable, Protocol
@@ -92,7 +97,11 @@ class Backend(Protocol):
 
 
 class DockerBackend:
-    def __init__(self, projects_dir: str, manager_image: str) -> None:
+    def __init__(
+        self, projects_dir: str, manager_image: str, *, local_origin: str = "", api_token: str = ""
+    ) -> None:
+        self.local_origin = local_origin
+        self._proxy_key = api_token.encode()
         self.projects_dir = projects_dir
         self.manager_image = manager_image
         self.shared_network = os.environ.get("NAIJ_MANAGER_NETWORK", SHARED_NETWORK)
@@ -498,21 +507,45 @@ class DockerBackend:
             timeout=60,
         )
 
-    @staticmethod
-    def _colab_masks(image: str, config: str) -> list[dict[str, Any]]:
-        # The isolated OAuth server cannot run Colab. Cover only the two
-        # discovery directories with an existing, read-only volume containing
-        # neither kernel.json nor package.json. Podman copies files into tmpfs.
-        if image != FALLBACK_IMAGES[0]:
-            return []
-        return [
-            {
-                "type": "volume", "source": config, "read_only": True,
-                "target": f"/opt/conda/share/jupyter/{directory}",
-                "volume": {"nocopy": True},
-            }
-            for directory in ("kernels/google-colab", "labextensions/jupyterlab-colab")
+    def notebook_proof(self, base_path: str) -> str:
+        # A notebook can verify the local manager without ever getting its API token.
+        return hmac.digest(self._proxy_key, b"jupyter:" + base_path.encode(), "sha256").hex()
+
+    def gateway_key(self) -> bytes:
+        return hmac.digest(self._proxy_key, b"colab-egress-v1", "sha256")
+
+    def _configure_colab(self, compose: dict[str, Any], config: str, base_path: str) -> None:
+        notebook = compose["services"]["jupyter-server"]
+        env = notebook["environment"]
+        fallback = notebook["image"] == FALLBACK_IMAGES[0]
+        enabled = fallback and bool(self.local_origin and self._proxy_key)
+        # Remove the two 3.3.1/2 discovery masks on upgrade. Keep them on LAN:
+        # the account and Google's browser callback are for local Play only.
+        targets = (
+            "/opt/conda/share/jupyter/kernels/google-colab",
+            "/opt/conda/share/jupyter/labextensions/jupyterlab-colab",
+        )
+        mounts = notebook["volumes"]
+        mounts[:] = [
+            mount for mount in mounts
+            if not (isinstance(mount, dict) and mount.get("source") == config and mount.get("target") in targets)
         ]
+        startup = ["/bin/bash", f"{JUPYTER_CONFIG_DIR}/colab_start.sh"]
+        if notebook.get("entrypoint") == startup:
+            notebook.pop("entrypoint")
+        env.pop("NAIJ_COLAB_ORIGIN", None)
+        env.pop("NAIJ_COLAB_PROXY_SHA256", None)
+        env.pop("NAIJ_COLAB_GATEWAY_KEY", None)
+        if enabled:
+            env["NAIJ_COLAB_ORIGIN"] = self.local_origin
+            env["NAIJ_COLAB_PROXY_SHA256"] = hashlib.sha256(self.notebook_proof(base_path).encode()).hexdigest()
+            env["NAIJ_COLAB_GATEWAY_KEY"] = self.gateway_key().hex()
+            notebook["entrypoint"] = startup
+        elif fallback:
+            mounts.extend({
+                "type": "volume", "source": config, "target": target,
+                "read_only": True, "volume": {"nocopy": True},
+            } for target in targets)
 
     @staticmethod
     def _colab_mount() -> dict[str, Any]:
@@ -601,7 +634,6 @@ class DockerBackend:
                 f"{workspace_name}:/home/jovyan",
                 f"{names['config']}:{JUPYTER_CONFIG_DIR}:ro",
                 self._colab_mount(),
-                *self._colab_masks(notebook, names["config"]),
             ],
             "environment": {
                 "JUPYTER_CONFIG_PATH": JUPYTER_CONFIG_PATH,
@@ -619,7 +651,7 @@ class DockerBackend:
             "labels": {**common_labels, f"{LABEL_PREFIX}.role": "jupyter"},
         }
         self._set_notebook_gpu(notebook_service, gpu)
-        return {
+        compose = {
             "name": names["project"],
             "services": {
                 "jupyter-server": notebook_service,
@@ -661,6 +693,9 @@ class DockerBackend:
             },
         }
 
+        self._configure_colab(compose, names["config"], base_path)
+        return compose
+
     async def _refresh_notebook(
         self, org: str, competition: str
     ) -> dict[str, Any] | None:
@@ -671,21 +706,20 @@ class DockerBackend:
         old_mount = f"{self.names(org, competition)['config']}:/home/jovyan/.jupyter:ro"
         mounts = notebook["volumes"]
         account = self._colab_mount()
-        masks = [
-            mask for mask in self._colab_masks(notebook["image"], self.names(org, competition)["config"])
-            if mask not in mounts
-        ]
         requested = notebook.get("x-naij-gpu")
         gpu = await self._gpu_mode(notebook["image"], requested)
         original = copy.deepcopy(compose)
-        self._set_notebook_gpu(notebook, gpu)
-        if old_mount not in mounts and account in mounts and not masks and original == compose:
-            return None
-        if masks:
-            mounts.extend(masks)
+        self._configure_colab(
+            compose, self.names(org, competition)["config"],
+            f"/nitro/competitions/{org}/{competition}/jupyter/",
+        )
+        if original != compose and "NAIJ_COLAB_ORIGIN" in notebook["environment"]:
             await self._write_notebook_config(
-                org, competition, notebook["labels"][f"{LABEL_PREFIX}.workspace"]
+                org, competition, notebook["labels"][f"{LABEL_PREFIX}.workspace"], colab=True
             )
+        self._set_notebook_gpu(notebook, gpu)
+        if old_mount not in mounts and account in mounts and original == compose:
+            return None
         if old_mount in mounts:
             mounts[mounts.index(old_mount)] = (
                 f"{self.names(org, competition)['config']}:{JUPYTER_CONFIG_DIR}:ro"
@@ -702,7 +736,9 @@ class DockerBackend:
         self._atomic_compose(path, compose)
         return original
 
-    async def _write_notebook_config(self, org: str, competition: str, workspace: str) -> None:
+    async def _write_notebook_config(
+        self, org: str, competition: str, workspace: str, *, colab: bool = False
+    ) -> None:
         base_path = f"/nitro/competitions/{org}/{competition}/jupyter/"
         config = (
             f"c.ServerApp.base_url = {base_path!r}\n"
@@ -712,10 +748,34 @@ class DockerBackend:
             "c.IdentityProvider.token = ''\n"
             "c.ServerApp.jpserver_extensions.update({'jupyterlab_colab': False})\n"
         )
-        await self._write_volume_file(
-            self.names(org, competition)["config"], "jupyter_server_config.py",
-            config.encode(), self.labels(org, competition, "jupyter-config", workspace=workspace),
-            mode=0o644,
+        volume = self.names(org, competition)["config"]
+        labels = self.labels(org, competition, "jupyter-config", workspace=workspace)
+        if not colab:
+            await self._write_volume_file(volume, "jupyter_server_config.py", config.encode(), labels, mode=0o644)
+            return
+        config += (
+            "import os, sys\n"
+            "if os.environ.get('NAIJ_COLAB_ORIGIN'):\n"
+            f"    sys.path.insert(0, {JUPYTER_CONFIG_DIR!r})\n"
+            "    c.ServerApp.jpserver_extensions.update({'naij_colab': True})\n"
+            "    c.ServerApp.reraise_server_extension_failures = True\n"
+        )
+        # Install the adapter with the server config, not into the user's home
+        # or site-packages. Only this read-only volume is on the server path.
+        await self._create_volume(volume, labels)
+        package = resources.files(__package__)
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            for name in ("naij_colab.py", "colab_network.py", "colab_consent.py",
+                         "colab_consent.js", "colab_start.sh", "jupyter_server_config.py"):
+                content = config.encode() if name == "jupyter_server_config.py" else package.joinpath(name).read_bytes()
+                entry = tarfile.TarInfo(name)
+                entry.size = len(content)
+                tar.addfile(entry, io.BytesIO(content))
+        await self.run(
+            ["docker", "run", "--rm", "-i", "--network", "none", "-v", f"{volume}:/target",
+             "--entrypoint", "tar", self.manager_image, "-xf", "-", "-C", "/target"],
+            input_bytes=archive.getvalue(), timeout=60,
         )
 
     async def _prepare_legacy(
@@ -1252,7 +1312,10 @@ class DockerBackend:
                 legacy_context["created_config"] = not bool(
                     await self._volume_details(names["config"])
                 )
-                await self._write_notebook_config(org, competition, legacy_context["workspace"])
+                await self._write_notebook_config(
+                    org, competition, legacy_context["workspace"],
+                    colab=bool(self.local_origin and self._proxy_key and resolved_images[0] == FALLBACK_IMAGES[0]),
+                )
                 await self._write_volume_file(
                     names["config"], "migrated", b"", config_labels, mode=0o644
                 )

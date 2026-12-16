@@ -2201,7 +2201,7 @@ class ManagerProxyTests(unittest.IsolatedAsyncioTestCase):
                 response = await self.client.get(path, headers=self.headers, cookies=cookies)
                 self.assertEqual(response.status, status)
 
-    async def test_only_proxy_submission_gets_extended_timeout(self) -> None:
+    async def test_submission_and_kernel_consent_can_outlast_normal_http_requests(self) -> None:
         prefix = "/nitro/competitions/org/contest"
         session = self.app["http"]
         with patch.object(session, "request", wraps=session.request) as upstream:
@@ -2212,6 +2212,10 @@ class ManagerProxyTests(unittest.IsolatedAsyncioTestCase):
                 ("POST", "proxy/task/73/submit-preview", 30),
                 ("POST", "proxy/submission-status", 30),
                 ("POST", "jupyter/task/73/submit", 30),
+                ("POST", "jupyter/api/sessions", 1500),
+                ("POST", "jupyter/api/jupyterlab-colab/login", 1500),
+                ("POST", "jupyter/api/kernels/abc/restart", 1500),
+                ("GET", "jupyter/api/sessions", 30),
             ):
                 with self.subTest(method=method, path=path):
                     response = await self.client.request(
@@ -2223,7 +2227,7 @@ class ManagerProxyTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(timeout.total, total)
                     if total == 900:
                         self.assertEqual((timeout.connect, timeout.sock_connect), (30, 30))
-                    else:
+                    elif total == 30:
                         self.assertEqual(timeout, session.timeout)
 
     async def test_kernel_websocket_is_bidirectional(self) -> None:

@@ -1077,7 +1077,8 @@ def _forward_headers(request: web.Request, target_host: str) -> dict[str, str]:
     headers = {}
     for key, value in request.headers.items():
         lowered = key.lower()
-        if lowered in HOP_HEADERS or lowered == "host":
+        if (lowered in HOP_HEADERS or lowered in {"host", "x-naij-notebook-proof", "x-real-ip"}
+                or lowered.startswith("x-forwarded-")):
             continue
         if lowered == "authorization":
             bearer = value.removeprefix("Bearer ") if value.startswith("Bearer ") else ""
@@ -1171,14 +1172,24 @@ async def reverse_proxy(request: web.Request) -> web.StreamResponse:
         raise web.HTTPNotFound()
     target = f"http://{target_host}{target_path}"
     headers = _forward_headers(request, target_host)
+    if role == "jupyter" and not request.app["lan"]:
+        backend = request.app["backend"]
+        headers["Host"] = request.host
+        if isinstance(backend, DockerBackend):
+            base = f"{BASE_PATH}/competitions/{org}/{competition}/jupyter/"
+            headers["X-Naij-Notebook-Proof"] = backend.notebook_proof(base)
     if request.headers.get("Upgrade", "").lower() == "websocket":
         return await _proxy_websocket(request, target, headers)
     session: ClientSession = request.app["http"]
-    timeout = (
-        PROXY_SUBMIT_TIMEOUT
-        if role == "proxy" and request.method == "POST" and PROXY_SUBMIT_PATH.fullmatch(tail)
-        else session.timeout
-    )
+    timeout = session.timeout
+    if role == "proxy" and request.method == "POST" and PROXY_SUBMIT_PATH.fullmatch(tail):
+        timeout = PROXY_SUBMIT_TIMEOUT
+    elif role == "jupyter" and request.method in {"POST", "PATCH", "DELETE"} and (
+        tail.startswith(("api/jupyterlab-colab/", "api/kernels/", "api/sessions/"))
+        or tail in {"api/sessions", "api/kernels"}
+    ):
+        # The initial session request waits for user consent and VM allocation.
+        timeout = ClientTimeout(total=1500, connect=HTTP_TIMEOUT_SECONDS)
     async with session.request(
         request.method,
         target,
@@ -1409,7 +1420,10 @@ def create_app(
         middlewares=[errors_middleware, security_middleware], client_max_size=2 * 1024**3
     )
     app["store"] = store or ManagerStore(state_path)
-    app["backend"] = backend or DockerBackend(projects, manager_image)
+    local = not lan and urlsplit(public_url).hostname in {"localhost", "127.0.0.1", "::1"}
+    app["backend"] = backend or DockerBackend(
+        projects, manager_image, local_origin=_origin(public_url) if local else "", api_token=api_token
+    )
     app["api_token"] = api_token
     app["dashboard_token"] = dashboard_token or ""
     app["public_url"] = public_url

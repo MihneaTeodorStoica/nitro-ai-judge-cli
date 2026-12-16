@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nitro-ai-judge-cli"
-version = "3.3.2"
+version = "3.3.3"
 description = "CLI client for judge.nitro-ai.org"
 dynamic = ["readme"]
 license = "MIT AND OFL-1.1"
@@ -43,4 +43,4 @@ readme = {file = ["README.md"], content-type = "text/markdown"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-"nitro_ai_judge_cli.manager" = ["assets/*"]
+"nitro_ai_judge_cli.manager" = ["assets/*", "colab_consent.js", "colab_start.sh"]

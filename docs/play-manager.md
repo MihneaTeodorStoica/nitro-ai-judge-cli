@@ -27,13 +27,14 @@ The manager joins their shared external `naij-play` network and forwards:
 The proxy supports request and response headers, redirects, cookies, REST,
 terminals, and bidirectional WebSockets. Jupyter receives a manager-owned
 configuration volume with its full stable base URL, forwarded-header trust,
-and remote access enabled. The notebook image's entrypoint remains unchanged.
+and remote access enabled. Only the local fallback uses a Play startup script
+to allow the manager's Colab gateway after applying the image's firewall.
 
 ## GPU notebooks
 
 Play probes the selected image as the notebook user through NVIDIA CDI
-(`nvidia.com/gpu=all`), then Docker GPU requests. Contest, fallback and
-local Colab notebooks use the GPU when available and CPU otherwise. This
+(`nvidia.com/gpu=all`), then Docker GPU requests. Local notebooks use
+the GPU when available and CPU otherwise. This
 does not select a remote Google accelerator or install ML packages.
 
 `--gpu` requires access and `--no-gpu` skips detection. Start and restart
@@ -129,27 +130,22 @@ contest workspace does not erase it. To clear it, remove the Play containers
 that use the volume, then remove `naij-play-colab-account` with the container
 engine. The next notebook gets a new empty volume.
 
-The isolated Nitro OAuth server cannot run the local-only Colab kernel.
-After upgrading, stop and start older fallback notebooks once to remove the
-incompatible launcher. To use Colab, save your work and run:
+In local Play, open the regular fallback JupyterLab launcher and select
+**Python (Google Colab)**. Sign in with Google in your browser and approve
+the folder and hardware. **Python 3** still runs locally. No second notebook
+container or host Jupyter installation is needed. LAN managers and
+contest-specific images do not get the Colab integration.
 
-```sh
-naij play stop ORG/COMP
-naij play colab ORG/COMP
-```
+After upgrading the CLI, run `naij play manager update --yes`. Save your work
+and run `naij play restart ORG/COMP` for a running fallback workspace, or
+`naij play start ORG/COMP` for a stopped one. Reload JupyterLab.
 
-Keep the terminal open. The CLI starts the pinned fallback image separately,
-mounts the stopped workspace at `/workspace`, and opens an authenticated
-loopback JupyterLab in your desktop browser. It doesn't install host packages
-or expose a container port. Select **Python (Google Colab)** and sign in.
-The CLI forwards the Google browser callback to the extension. The saved
-account is shared, but folder and hardware approval remain per workspace.
-
-This container has internet access, not the contest network or submission
-proxy. Only open trusted workspaces when contest rules permit it. Selected
+Only use Colab where contest rules permit it. The fallback notebook can
+reach Google’s sign-in and Colab services through the manager, not arbitrary
+internet hosts. Code in that notebook can also use those services. Selected
 files can be sent to Google, and remote changes can overwrite local files.
-Don't start the contest notebook concurrently. Release runtimes in Lab
-before pressing Ctrl+C. Then use `naij play start ORG/COMP` to return to Nitro.
+Choose a project subfolder to limit sharing. Release remote runtimes before
+stopping Play; stopping a container does not guarantee Google stops billing.
 
 ## Operations and API
 

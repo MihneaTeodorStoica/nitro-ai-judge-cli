@@ -345,8 +345,8 @@ Lifecycle behavior:
   interactive use. Automation must pass `--force`.
 - `logs` is redacted before it leaves the manager; `logs --follow` streams it.
 - `cancel` requests cancellation of the latest queued or running operation.
-- Play automatically uses available NVIDIA GPUs for contest, fallback and
-  local Colab notebooks. `--gpu` requires access; `--no-gpu` skips detection.
+- Play automatically uses available NVIDIA GPUs for local notebooks.
+  `--gpu` requires access; `--no-gpu` skips detection.
   On confirmed SELinux device denial, Play can disable labeling for the GPU
   notebook only. To [require labels](docs/play-manager.md#gpu-notebooks),
   run `NAIJ_GPU_ALLOW_UNLABELED=0 naij play manager update --yes`.
@@ -361,11 +361,11 @@ Lifecycle behavior:
 - `start` and `restart` keep saved images. Use `naij play recreate ORG/COMPETITION
   --pull always` to refresh an existing environment without deleting its workspace.
   `--pull never` requires cached images and never downloads a replacement.
-- To use Colab, save your work, run `naij play stop ORG/COMP`, then
-  `naij play colab ORG/COMP`. The CLI opens a separate local container with
-  network access and the same workspace. No host Jupyter installation is
-  needed. All Play notebooks can read or change the [shared Google account](docs/play-manager.md#colab-account-storage).
-  Only use trusted images and code. Release Google runtimes before Ctrl+C.
+- In a local fallback notebook, select **Python (Google Colab)** beside
+  **Python 3** in the regular JupyterLab launcher. No second container or
+  host Jupyter installation is needed. Use Colab only where permitted.
+  All Play notebooks can read or change the [shared Google account](docs/play-manager.md#colab-account-storage).
+  Release Google runtimes before stopping Play.
 
 The retired competition `--port`, `--proxy-port`, and `--bind` flags produce
 guidance instead of publishing a container port. Configure the single manager
@@ -581,7 +581,7 @@ python3 -m twine check dist/*
 docker build -f manager/Dockerfile -t naij-play-manager:dev .
 NAIJ_DOCKER_INTEGRATION=1 NAIJ_PLAY_MANAGER_IMAGE=naij-play-manager:dev \
   python3 -m unittest discover -s tests/integration -v
-git tag v3.3.2
+git tag v3.3.3
 git push origin main --tags
 ```
 

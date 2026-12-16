@@ -24,7 +24,7 @@ GLOBAL_OPTIONS = ("--api-url", "--submission-proxy", "--state-dir", "-V", "--ver
 PLAY_ACTIONS = (
     "play", "up", "pull", "start", "stop", "restart", "recreate", "down",
     "delete-container", "delete-image", "delete-workspace", "logs", "status",
-    "ps", "cancel", "open", "colab", "manager", "ls", "operations", "operation",
+    "ps", "cancel", "open", "manager", "ls", "operations", "operation",
 )
 MANAGER_ACTIONS = (
     "install", "update", "status", "open", "start", "stop", "restart",
@@ -86,7 +86,6 @@ PLAY_OPTION_GROUPS = {
     "ps": (("--json",), *_PLAY_SCOPED_OPTIONS),
     "cancel": _PLAY_SCOPED_OPTIONS,
     "open": _PLAY_SCOPED_OPTIONS,
-    "colab": (("--gpu", "--no-gpu"), *_PLAY_SCOPED_OPTIONS),
     "ls": (("--json",), ("--help",)),
     "operations": (
         ("--limit",), ("--offset",), ("--competition",), ("--status",),

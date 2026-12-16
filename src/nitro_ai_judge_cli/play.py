@@ -67,7 +67,6 @@ PLAY_ACTIONS = {
     "status",
     "cancel",
     "open",
-    "colab",
     "manager",
 }
 
@@ -644,10 +643,6 @@ def cmd_play(args: argparse.Namespace) -> int:
             print(f"Jupyter: {status.get('jupyter_url') or '—'}")
             print(f"Dashboard: {status.get('manager_url')}")
             return 0
-        if action == "colab":
-            from .play_colab import open_colab
-
-            return open_colab(org, competition, client.competition(org, competition), yes=yes, gpu=args.gpu)
         if action == "open":
             value = client.open_info(org, competition)
             url = str(value["jupyter_url"])
@@ -790,14 +785,11 @@ def populate_play_actions(actions: argparse._SubParsersAction) -> None:
         ("cancel", "Cancel the active competition operation"),
         ("ps", "Show a compact runtime snapshot"),
         ("open", "Open the stable Jupyter URL"),
-        ("colab", "Open a stopped workspace in a separate local Colab container"),
         ("delete-container", "Delete containers and private network, preserving workspace"),
         ("delete-image", "Delete cached competition images, preserving workspace"),
     ):
         command = actions.add_parser(name, help=help_text)
         _competition_argument(command)
-        if name == "colab":
-            _gpu_options(command)
         if name in {"start", "stop", "restart", "delete-container", "delete-image"}:
             command.add_argument("--detach", action="store_true", help="Queue without waiting")
     actions.add_parser("ls", help="List all managed competition environments")
