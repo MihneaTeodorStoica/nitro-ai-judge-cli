@@ -8,3 +8,6 @@ build/
 *.egg-info/
 .venv/
 contestant-jupyter-server-main/
+site/node_modules/
+site/.astro/
+site/public/media/

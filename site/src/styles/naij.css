@@ -1,0 +1,61 @@
+@font-face {
+  font-family: Inter;
+  src: url('/media/inter-latin-ext.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0100-024F, U+1E00-1EFF;
+}
+@font-face {
+  font-family: Inter;
+  src: url('/media/inter-latin.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Lexend Deca';
+  src: url('/media/lexend-deca-latin-ext.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0100-024F, U+1E00-1EFF;
+}
+@font-face {
+  font-family: 'Lexend Deca';
+  src: url('/media/lexend-deca-latin.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+:root {
+  --sl-font: Inter, system-ui, sans-serif;
+  --sl-color-bg: #171d32;
+  --sl-color-bg-nav: #222a45;
+  --sl-color-bg-sidebar: #1c233a;
+  --sl-color-text: #e4e6f0;
+  --sl-color-white: #f5f2eb;
+  --sl-color-accent-low: #354420;
+  --sl-color-accent: #d4f75b;
+  --sl-color-accent-high: #e2fb91;
+  --sl-color-text-accent: #d4f75b;
+  --sl-color-text-invert: #222a45;
+  --sl-content-width: 48rem;
+  --sl-line-height: 1.75;
+}
+:root[data-theme='light'] {
+  --sl-color-bg: #fffefa;
+  --sl-color-bg-nav: #f5f2eb;
+  --sl-color-bg-sidebar: #faf8f3;
+  --sl-color-text: #323e66;
+  --sl-color-white: #222a45;
+  --sl-color-accent-low: #ebf8b6;
+  --sl-color-accent: #405715;
+  --sl-color-accent-high: #30420f;
+  --sl-color-text-accent: #344f88;
+  --sl-color-text-invert: #fffefa;
+}
+h1, h2, h3, .site-title { font-family: 'Lexend Deca', Inter, sans-serif; letter-spacing: -.025em; }
+.sl-markdown-content :is(p, li, td) a, .landing a { text-decoration: underline; text-underline-offset: .18em; }
+:focus-visible { outline: 3px solid var(--sl-color-text-accent); outline-offset: 4px; }
+.sl-markdown-content :is(pre, table) { overflow-x: auto; max-width: 100%; }
+.sl-markdown-content img { border-radius: .65rem; border: 1px solid var(--sl-color-hairline); }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
+}

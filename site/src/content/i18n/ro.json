@@ -1,0 +1,15 @@
+{
+  "pagefind.clear_search": "Șterge căutarea",
+  "pagefind.load_more": "Arată mai multe rezultate",
+  "pagefind.search_label": "Caută în ghiduri",
+  "pagefind.filters_label": "Filtre",
+  "pagefind.zero_results": "Niciun rezultat pentru „[SEARCH_TERM]”",
+  "pagefind.many_results": "[COUNT] rezultate pentru „[SEARCH_TERM]”",
+  "pagefind.one_result": "Un rezultat pentru „[SEARCH_TERM]”",
+  "pagefind.alt_search": "Niciun rezultat pentru „[SEARCH_TERM]”. Iată rezultatele pentru „[DIFFERENT_TERM]”.",
+  "pagefind.search_suggestion": "Niciun rezultat pentru „[SEARCH_TERM]”. Încearcă una dintre căutările următoare:",
+  "pagefind.searching": "Se caută „[SEARCH_TERM]”…",
+  "expressiveCode.copyButtonCopied": "Copiat!",
+  "expressiveCode.copyButtonTooltip": "Copiază în clipboard",
+  "expressiveCode.terminalWindowFallbackTitle": "Fereastră de terminal"
+}

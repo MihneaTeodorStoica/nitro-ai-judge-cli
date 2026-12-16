@@ -103,7 +103,7 @@ async def capture_tui(output: Path) -> None:
             await pilot.pause()
 
             def frame() -> Image.Image:
-                svg = app.export_screenshot(title="NAIJ 3.2 · fictional offline demo")
+                svg = app.export_screenshot(title="naij · fictional offline demo")
                 with Image.open(BytesIO(cairosvg.svg2png(bytestring=svg.encode()))) as png:
                     return png.convert("RGB")
 

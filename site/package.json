@@ -1,0 +1,17 @@
+{
+  "name": "naij-manual",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "predev": "node prepare.mjs",
+    "dev": "astro dev",
+    "prebuild": "node prepare.mjs",
+    "build": "astro build",
+    "preview": "astro preview"
+  },
+  "dependencies": {
+    "@astrojs/starlight": "0.43.3",
+    "astro": "7.5.2"
+  }
+}

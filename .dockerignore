@@ -6,6 +6,7 @@ build
 dist
 manager-state
 skills-lock.json
+site/
 tests
 wiki
 *.egg-info

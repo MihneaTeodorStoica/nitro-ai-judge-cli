@@ -1,4 +1,74 @@
-# Release media
+# Project media
+
+`naij.svg` is the original duck and wordmark. `naij-icon.svg` is the small
+head-only version. `naij.png` is the 180×72 Markdown export. `social.png` and
+`social-ro.png` are opaque 1280×640 cards for English and Romanian.
+
+## Real local replay
+
+[Ten-second GIF](replay.gif) · [WebM](replay.webm) · [Launcher still](colab-launcher.png)
+
+The contest is fictional. Play actually started its local fallback. The edit
+condenses downloads, startup and a separate owner-operated notebook sign-in.
+It shows the launcher, not Google authentication, training or a submission.
+
+1. Use a disposable Linux VM or a **separate rootless Podman store and socket**.
+   A new port or state directory alone still shares the Google account volume.
+   In a private shell, clear inherited `NAIJ_*`, `NITRO_*`, `PROXY_URL`, runtime
+   endpoints, remote connections and registry credentials. Use empty auth files,
+   Docker config and a new browser profile. Create a disk-backed temporary
+   directory `T` with mode 0700 and enough room for both images.
+2. Run this service in the foreground in the isolated environment:
+
+   ```sh
+   podman --root "$T/root" --runroot "$T/run" --volumepath "$T/volumes" \
+     --network-config-dir "$T/networks" --tmpdir "$T/tmp" \
+     system service --time=0 "unix://$T/podman.sock"
+   ```
+
+3. In a second clean shell with the same `T`, set the endpoints and check isolation:
+
+   ```sh
+   unset DOCKER_CONTEXT CONTAINER_CONNECTION
+   export CONTAINER_HOST="unix://$T/podman.sock" DOCKER_HOST="unix://$T/podman.sock"
+   export NAIJ_STATE_DIR="$T/state"
+   podman info --format '{{json .Store}}'
+   podman ps -a
+   podman volume ls
+   ```
+
+   Require graph root, run root and volume path under `T`, no containers or
+   volumes, and a Compose provider using that socket. Check the provider's
+   `ps` invocation with an empty test project and a wrapper that refuses any
+   other endpoint. Stop on mismatch. Never retry against the default engine.
+4. Choose an unused loopback port. Record the second command in a clean PTY
+   with a neutral prompt. Keep the transcript and raw screenshots private.
+
+   ```sh
+   naij play manager install --bind 127.0.0.1 --port 51124 --yes
+   naij play demo-lab/spring-challenge --no-gpu
+   naij play status demo-lab/spring-challenge --json
+   ```
+
+   Require `data.workspace_state` = `running`, `data.service_health` = `healthy`
+   and `data.images.notebook.name` equal to `FALLBACK_IMAGES[0]` in the matching
+   `manager/backend.py`. The proxy alone can set `image_fallback`. If the notebook
+   is contest-specific, try `demo-lab/vision-lab` instead. Do not force fallback.
+5. In a new Playwright Chromium context, block service workers and requests
+   outside the reported loopback origin (including WebSockets). Open only the
+   printed Jupyter URL. If prompted, have the owner sign in privately. Never
+   record login. Capture the launcher and hover over **Python (Google Colab)**
+   beside **Python 3**. Do not click. Close and discard the profile.
+6. Even on failure, run `naij play stop demo-lab/spring-challenge` (or the
+   replacement reference) and `naij play manager stop` in the isolated shell.
+   Check that no containers run, stop only this service and discard its store.
+   Never prune the host.
+7. Render the recorded command (0–2 s), completion and URL (2–4 s), launcher
+   (4–7 s) and highlighted notebook choices (7–10 s) at 960×480. Export a
+   palette-optimized GIF and silent VP9 WebM with FFmpeg. Inspect every cut for
+   personal data, tokens, private paths and digests before sharing.
+
+## Offline interface captures
 
 These are captures of the real interfaces using fictional, offline data:
 
@@ -12,7 +82,7 @@ These are captures of the real interfaces using fictional, offline data:
 Together the files are under 1 MB. They contain no personal data, private
 paths, cookies, tokens, submission records, or registry digests.
 
-## Reproduce
+### Reproduce offline
 
 Install the checkout in a virtual environment and provision the renderer and
 headless browser before capturing:

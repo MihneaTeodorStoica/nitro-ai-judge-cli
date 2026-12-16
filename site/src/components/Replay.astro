@@ -1,0 +1,69 @@
+---
+const ro = Astro.locals.starlightRoute.locale === 'ro';
+const media = `${import.meta.env.BASE_URL}media/`;
+const root = import.meta.env.BASE_URL + (ro ? 'ro/' : '');
+const paths = ro ? [
+  ['replay', 'Antrenament în echipă', 'Alegeți o problemă. Fiecare elev lucrează pe laptopul propriu.'],
+  ['contest', 'Date și rezultate', 'Descarcă fișierele permise și vezi cum a fost evaluată o soluție.'],
+  ['automation', 'Automatizare', 'Citește lista problemelor din Python cu ajutorul opțiunii --json.'],
+] : [
+  ['replay', 'Practise together', 'Pick one problem. Each student works on their own laptop.'],
+  ['contest', 'Data and feedback', 'Download permitted files and see how a solution was scored.'],
+  ['automation', 'Automation', 'Read the task list from Python with --json.'],
+];
+---
+<div class="landing">
+  <a class="language" lang={ro ? 'en' : 'ro'} href={import.meta.env.BASE_URL + (ro ? '' : 'ro/')}>{ro ? 'English' : 'Română'}</a>
+  <div class="intro">
+    <div>
+      <h1 id="_top">{ro ? 'Reia concursurile Nitro AI. Nu ai nevoie de o placă video dedicată.' : 'Replay past Nitro AI contests. No local GPU required.'}</h1>
+      <p>{ro ? 'Rulează pe procesor sau alege Google Colab în JupyterLab când Play folosește local imaginea standard de rezervă.' : 'Run locally on CPU, or choose Google Colab in a compatible local fallback notebook.'}</p>
+      <nav aria-label={ro ? 'Primii pași' : 'Get started'}>
+        <a class="primary" href={`${root}replay/`}>{ro ? 'Reia un concurs' : 'Replay a contest'}</a>
+        <a href={`${root}terminal/`}>{ro ? 'Încearcă terminalul' : 'Try the terminal'}</a>
+      </nav>
+    </div>
+    <img src={`${media}naij.svg`} alt="naij" width="500" height="200" />
+  </div>
+  <figure>
+    <video controls muted playsinline preload="none" width="960" height="480" poster={`${media}colab-launcher.png`} aria-describedby="caption">
+      <source src={`${media}replay.webm`} type="video/webm" />
+    </video>
+    <figcaption id="caption">
+      {ro ? 'Concurs fictiv, imagine de rezervă reală, rulată local. Am scurtat timpul de pornire.' : 'Fictional contest, real local fallback. Setup time condensed.'}
+      {' '}<a href={`${media}replay.gif`}>GIF</a>
+    </figcaption>
+    <details>
+      <summary>{ro ? 'Descrierea clipului de 10 secunde' : 'Ten-second video transcript'}</summary>
+      <p><code>naij play demo-lab/spring-challenge --no-gpu</code> {ro ? 'pornește mediul. Terminalul afișează adresa locală Jupyter. După autentificarea în mediul de lucru, în JupyterLab apar Python 3 și Python (Google Colab). A doua opțiune este evidențiată, fără să fie pornită.' : 'starts the workspace. The terminal prints the local Jupyter URL. After notebook sign-in, JupyterLab shows Python 3 and Python (Google Colab). The second option is highlighted but not started.'}</p>
+    </details>
+  </figure>
+  <div class="paths">
+    {paths.map(([slug, title, copy]) => <section><h2><a href={`${root}${slug}/`}>{title}</a></h2><p>{copy}</p></section>)}
+  </div>
+</div>
+<style>
+  .landing { max-width: 70rem; margin: auto; }
+  a:not(.primary) { color: var(--sl-color-text-accent); }
+  .language { display: none; }
+  .intro { display: grid; grid-template-columns: 1.7fr 1fr; align-items: center; gap: 5%; padding-block: clamp(1.25rem, 5vw, 4.25rem); }
+  .intro img { width: 100%; height: auto; }
+  h1 { font-size: clamp(2.15rem, 4vw, 3.75rem); line-height: 1.1; text-wrap: balance; }
+  .intro p { max-width: 52ch; margin-top: 1.4rem; font-size: 1.15rem; }
+  nav { display: flex; align-items: center; gap: 1.25rem; flex-wrap: wrap; margin-top: 1.7rem; font-weight: 700; }
+  .primary { background: #d4f75b; color: #222a45; padding: .8rem 1.25rem; border-radius: .65rem; box-shadow: 0 3px 0 #222a45; }
+  .primary:hover { background: #e6ff99; }
+  figure { margin: 1.5rem auto; max-width: 60rem; }
+  video { display: block; width: 100%; height: auto; border-radius: 1rem; border: 1px solid var(--sl-color-gray-5); }
+  figcaption, details { margin-top: .75rem; font-size: .95rem; }
+  summary { cursor: pointer; font-weight: 600; }
+  .paths { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2rem; margin: 3rem auto; }
+  section { border-top: 3px solid #e57d5d; padding-top: 1rem; }
+  h2 { font-size: 1.25rem; margin-bottom: .6rem; }
+  @media (max-width: 48rem) {
+    .language { display: inline-block; }
+    .intro, .paths { grid-template-columns: 1fr; gap: 1.5rem; }
+    .intro img { max-width: 12rem; }
+    nav { gap: 1rem; }
+  }
+</style>
