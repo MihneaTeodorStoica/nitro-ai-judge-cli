@@ -5,7 +5,6 @@ on:
     branches:
       - main
     paths:
-      - README.md
       - SECURITY.md
       - CONTRIBUTING.md
       - CODE_OF_CONDUCT.md
@@ -32,14 +31,12 @@ jobs:
           source_dir="${RUNNER_TEMP}/wiki-source"
           wiki_dir="${RUNNER_TEMP}/wiki"
           mkdir -p "${source_dir}"
-          cp README.md "${source_dir}/Home.md"
           cp SECURITY.md "${source_dir}/Security.md"
           cp CONTRIBUTING.md "${source_dir}/Contributing.md"
           cp CODE_OF_CONDUCT.md "${source_dir}/Code-of-Conduct.md"
           cp wiki/*.md "${source_dir}/"
 
           git clone "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git" "${wiki_dir}"
-          git -C "${wiki_dir}" rm -r --ignore-unmatch -- .
           cp "${source_dir}"/*.md "${wiki_dir}/"
           git -C "${wiki_dir}" add .
 

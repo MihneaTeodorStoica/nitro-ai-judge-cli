@@ -79,13 +79,16 @@ class PackagingMetadataTests(unittest.TestCase):
         description = metadata.get_payload()
         repository = "MihneaTeodorStoica/nitro-ai-judge-cli"
         assets = f"https://raw.githubusercontent.com/{repository}/v{version}/docs/assets/"
-        for asset in ("tui-overview.png", "tui-keyboard.gif", "play-manager.png"):
+        for asset in (
+            "naij.png", "replay.gif", "colab-launcher.png",
+            "tui-overview.png", "tui-keyboard.gif", "play-manager.png",
+        ):
             self.assertIn(f"]({assets}{asset})", description)
         self.assertIn(
             f"](https://github.com/{repository}/blob/v{version}/docs/assets/README.md)",
             description,
         )
-        self.assertNotIn("](docs/assets/", description)
+        self.assertNotRegex(description, r"\]\((?!https://)")
 
     def test_built_distributions_include_release_metadata_and_assets(self) -> None:
         # Distribution inspection is an explicit release check: ordinary unit
