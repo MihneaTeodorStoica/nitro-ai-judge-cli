@@ -78,6 +78,25 @@ amd64/arm64 GHCR version and promotes the minor and `stable` tags before PyPI
 trusted publishing in the `pypi` environment and the GitHub release. Never
 reuse a version or upload an existing PyPI filename.
 
+## Shared runtime digest updates
+
+The [runtime pin updater](https://github.com/MihneaTeodorStoica/nitro-ai-judge-cli/actions/workflows/update-runtime-pins.yml)
+checks GHCR's public `stable` notebook and proxy tags once an hour. It can also
+be run manually from Actions. The tags must identify the same published runtime
+version and revision and match both exact release tags. It opens or updates a
+single pull request with immutable digest pins and preserves the previous pins
+for existing workspaces. Review and merge it like any other change; a new CLI
+release is still required to distribute the manager update to stable users.
+
+Enable **Allow GitHub Actions to create and approve pull requests** in
+Settings > Actions > General > Workflow permissions for the repository.
+The updater uses its scoped `GITHUB_TOKEN`, never approves or merges its own
+PRs, and requires no cross-repository secret. Approve the automated PR's CI
+runs if GitHub requires approval.
+
+Changes to the runtime's main branch do not update the stable images. Publish
+a new tested runtime release upstream before running the updater.
+
 ## Pull Requests
 
 - Keep each change focused and avoid unrelated refactors.
