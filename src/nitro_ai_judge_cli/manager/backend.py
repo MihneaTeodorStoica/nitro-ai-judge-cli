@@ -46,10 +46,10 @@ JUPYTER_CONFIG_DIR = "/etc/naij-jupyter"
 JUPYTER_CONFIG_PATH = f"{JUPYTER_CONFIG_DIR}:/etc/jupyter"
 PULL_PROGRESS_INTERVAL = 1
 # Shared runtime pins are updated together by scripts/update_runtime_pins.py.
-FALLBACK_RUNTIME_VERSION = "1.3.0"
+FALLBACK_RUNTIME_VERSION = "1.4.1"
 FALLBACK_IMAGES = (
-    "ghcr.io/mihneateodorstoica/nitro-contestant-notebook@sha256:8122d5405a393a2b7ff8802e54c7077dd9c6ff546102aa000cc8c1860b74a8fa",
-    "ghcr.io/mihneateodorstoica/nitro-submission-proxy@sha256:6525e26f8e605269df87b80a40dabaa11cdf08b168cfeb3fa5c31cb5c73b9597",
+    "ghcr.io/mihneateodorstoica/nitro-contestant-notebook@sha256:7a8c45ca2a62dd5071f4c7e25d4e393b9391f24bca2c287c677e9d2e0d5fd816",
+    "ghcr.io/mihneateodorstoica/nitro-submission-proxy@sha256:913c5ecfead80e6eb8299960b3e9165ce1735b0d5128b0dbe6394e8e684afffb",
 )
 # These earlier pins are recognized only from saved environments.
 V3_0_2_FALLBACK_IMAGES = (
@@ -69,6 +69,11 @@ V3_2_1_FALLBACK_IMAGES = (
     "ghcr.io/mihneateodorstoica/nitro-submission-proxy@sha256:841c524880f298ee92a18c8e508765127727b7302385552e0157e59dbf22ce51",
 )
 PREVIOUS_FALLBACK_IMAGES = (
+    # Runtime 1.3.0
+    (
+        "ghcr.io/mihneateodorstoica/nitro-contestant-notebook@sha256:8122d5405a393a2b7ff8802e54c7077dd9c6ff546102aa000cc8c1860b74a8fa",
+        "ghcr.io/mihneateodorstoica/nitro-submission-proxy@sha256:6525e26f8e605269df87b80a40dabaa11cdf08b168cfeb3fa5c31cb5c73b9597",
+    ),
     V3_0_2_FALLBACK_IMAGES,
     V3_0_3_FALLBACK_IMAGES,
     V3_2_0_FALLBACK_IMAGES,
