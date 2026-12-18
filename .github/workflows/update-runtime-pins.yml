@@ -1,0 +1,50 @@
+name: Update contestant runtime pins
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-runtime-pins
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: docker/setup-buildx-action@v3
+      - name: Test the updater
+        run: python -m unittest discover -s tests -p test_runtime_pins.py -v
+      - name: Resolve the tested stable runtime
+        id: runtime
+        run: python scripts/update_runtime_pins.py
+      - name: Open or update the runtime PR
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8
+        with:
+          base: main
+          branch: automation/runtime-pins
+          delete-branch: true
+          add-paths: src/nitro_ai_judge_cli/manager/backend.py
+          commit-message: "chore: update contestant runtime to ${{ steps.runtime.outputs.version }}"
+          title: "chore: update contestant runtime to ${{ steps.runtime.outputs.version }}"
+          body: |
+            Update the fallback notebook and submission proxy to the tested
+            stable runtime ${{ steps.runtime.outputs.version }}.
+            Upstream revision: https://github.com/MihneaTeodorStoica/contestant-jupyter-server/commit/${{ steps.runtime.outputs.revision }}
+
+            Both manifests were checked against their exact release tags and OCI
+            identity. The previous digests remain recognized for saved workspaces.
+            Review normal CLI CI before merging; no release is published automatically.

@@ -10,28 +10,14 @@ try:
     from nitro_ai_judge_cli.manager.backend import (
         DockerBackend,
         FALLBACK_IMAGES,
-        V3_0_2_FALLBACK_IMAGES,
-        V3_0_3_FALLBACK_IMAGES,
-        V3_2_0_FALLBACK_IMAGES,
-        V3_2_1_FALLBACK_IMAGES,
+        PREVIOUS_FALLBACK_IMAGES,
     )
     from nitro_ai_judge_cli.play_protocol import WireError
 except ModuleNotFoundError:
     DockerBackend = None
     FALLBACK_IMAGES = ()
-    V3_0_2_FALLBACK_IMAGES = ()
-    V3_0_3_FALLBACK_IMAGES = ()
-    V3_2_0_FALLBACK_IMAGES = ()
-    V3_2_1_FALLBACK_IMAGES = ()
+    PREVIOUS_FALLBACK_IMAGES = ()
     WireError = Exception
-
-
-PREVIOUS_FALLBACK_PAIRS = (
-    V3_0_2_FALLBACK_IMAGES,
-    V3_0_3_FALLBACK_IMAGES,
-    V3_2_0_FALLBACK_IMAGES,
-    V3_2_1_FALLBACK_IMAGES,
-)
 
 
 @unittest.skipIf(DockerBackend is None, "aiohttp manager extra is not installed")
@@ -178,7 +164,7 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
         self.backend._pull_image.assert_not_awaited()
 
     async def test_competitions_share_pinned_fallback_references(self) -> None:
-        cached = {image for pair in PREVIOUS_FALLBACK_PAIRS for image in pair}
+        cached = {image for pair in PREVIOUS_FALLBACK_IMAGES for image in pair}
         primary_attempts: list[str] = []
 
         async def pull_image(image: str, *_args) -> None:
@@ -297,7 +283,7 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(images[role]["fallback"] for role in images))
 
     async def test_valid_saved_fallback_pair_remains_selected_when_contest_images_are_cached(self) -> None:
-        for index, saved in enumerate((FALLBACK_IMAGES, *PREVIOUS_FALLBACK_PAIRS)):
+        for index, saved in enumerate((FALLBACK_IMAGES, *PREVIOUS_FALLBACK_IMAGES)):
             with self.subTest(saved=saved):
                 backend = self.saved_backend(str(index), saved)
                 backend._image_present = AsyncMock(return_value=True)
@@ -369,7 +355,7 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
         self.backend._pull_image.assert_not_awaited()
 
     async def test_start_and_restart_preserve_saved_fallbacks(self) -> None:
-        for index, saved in enumerate(PREVIOUS_FALLBACK_PAIRS):
+        for index, saved in enumerate(PREVIOUS_FALLBACK_IMAGES):
             for action in ("start", "restart"):
                 with self.subTest(saved=saved, action=action):
                     backend = self.saved_backend(f"{index}-{action}", saved)
@@ -384,7 +370,7 @@ class SharedFallbackImageTests(unittest.IsolatedAsyncioTestCase):
                     backend._pull.assert_not_awaited()
 
     async def test_pull_play_recreate_migrate_only_to_cached_current_fallbacks(self) -> None:
-        for index, saved in enumerate(PREVIOUS_FALLBACK_PAIRS):
+        for index, saved in enumerate(PREVIOUS_FALLBACK_IMAGES):
             for cached in ((), FALLBACK_IMAGES):
                 for action in ("pull", "play", "recreate"):
                     with self.subTest(saved=saved, cached=bool(cached), action=action):
